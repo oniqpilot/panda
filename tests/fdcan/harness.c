@@ -760,6 +760,62 @@ static void late_frame_done_before_the_deadline_runs(void) {
   report("late_frame_done_before_the_deadline_runs");
 }
 
+// review r5: a cancelled copy stays pending through the next stock frame's cancel check, then completes (TXBTO) before
+// the release checks the TX FIFO, with the TX FIFO empty interrupt still pending: the release must see the latch, not
+// put a second copy behind it
+static void our_cancelled_frame_completes(void) {
+  tx_complete(0U);  // the controller, not an interrupt: no process_can
+}
+
+static void no_second_copy_after_a_late_one(void) {
+  pending();
+  cancel_ignored = true;
+  advance(CAN_BEHIND_DEADLINE_US + 100U);  // cancel requested, ignored: still pending
+  CHECK(cans[0]->TXBCR == 1U);
+  tx_done(2U);  // the last stock frame's forward went out on bus 2
+  request(LEFT);
+  fake_us += PERIOD_US - (CAN_BEHIND_DEADLINE_US + 100U);
+  counter++;
+  uint8_t dat[32];
+  stock_frame(dat);
+  put(0U, 0U, SPAS2, dat, SPAS2_DLC);
+  cans[0]->RXF0S = 1U;
+  forwarded_before = count(2U, SPAS2);
+  points_after_forward = 0;
+  irq_when = in_the_release;
+  irq_armed = our_cancelled_frame_completes;
+  can_rx(0U);
+  CHECK(irq_armed == NULL);  // it completed between the cancel check and the release
+  CHECK(completed(0U, SPAS2) == 1);  // the late one
+  CHECK(can_behind_late);
+  CHECK(count(0U, SPAS2) == 1);      // no second copy written
+  process_can(0U);                   // the TX FIFO empty interrupt
+  tx_done_all();
+  CHECK(count(0U, SPAS2) == 1);
+  report("no_second_copy_after_a_late_one");
+}
+
+// review r5: accepted false latch. A copy that completes in time but is first seen after the deadline (both the TX FIFO
+// empty and TIM2 interrupts held by another interrupt) latches: the controller keeps no completion time in the TX FIFO
+// configuration (that needs a Tx event FIFO, and the message RAM is full), so it fails closed
+static void in_time_frame_seen_late_latches(void) {
+  pending();
+  usb_frame_on_bus_0();  // queued behind it
+  advance(CAN_BEHIND_DEADLINE_US - 100U);
+  tx_complete(0U);       // went out in time
+  in_another_irq(200U);  // both interrupts held past the deadline
+  // TIM2's handler can run before the TX FIFO empty one (FDCAN3's interrupt numbers are above TIM2's): it must see the
+  // element free and write no cancel, which would drop the next frame written to it
+  advance(1U);
+  CHECK(cans[0]->TXBCR == 0U);
+  CHECK(can_behind_late);  // pinned: piggyback off until the panda restarts
+  process_can(0U);
+  tx_done_all();
+  CHECK(completed(0U, SPAS2) == 1);
+  CHECK(completed(0U, 0x1A0U) == 1);  // the USB frame went out
+  report("in_time_frame_seen_late_latches");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -783,5 +839,7 @@ int main(void) {
   ignored_cancel_goes_out_once();
   late_deadline_frame_on_the_wire();
   late_frame_done_before_the_deadline_runs();
+  no_second_copy_after_a_late_one();
+  in_time_frame_seen_late_latches();
   return (failed == 0) ? 0 : 1;
 }

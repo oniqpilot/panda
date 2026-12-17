@@ -18,7 +18,9 @@ FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 // resets TXBTO), a frame went out late if its cancel was requested and TXBTO says it went out anyway, or if it is first
 // seen gone at or after the deadline (it finished before the deadline's handler ran; the TX FIFO empty interrupt sees an
 // in-time one at once). Then no piggyback frame is released again until the panda restarts (can_behind_late): at most
-// one late frame per boot.
+// one late frame per boot. The completion time is not kept (that needs a Tx event FIFO; the message RAM is full), so a
+// frame that went out in time but is first seen after the deadline (both interrupts held by another) also latches: an
+// accepted false latch, fail closed.
 // Every path that changes a bus's TX FIFO (process_can from the TX interrupt, can_send from the RX interrupt and from
 // USB/SPI) can preempt the others, so the check and the write each run inside one critical section.
 #define CAN_BEHIND_DEADLINE_US 5000U
@@ -238,15 +240,20 @@ static void can_send_behind(uint8_t can_number, CANPacket_t *to_send, uint32_t a
   const can_ring *q = can_queues[bus_number];
 
   ENTER_CRITICAL();
-  if (!can_behind_late && ((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) == 1U) && (q->w_ptr == q->r_ptr) && ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U)) {
-    uint32_t tx_bit = 1UL << ((FDCANx->TXFQS >> FDCAN_TXFQS_TFQPI_Pos) & 0x1FU);
-    can_set_checksum(to_send);
-    can_send(to_send, bus_number, true);  // process_can writes it to tx_bit now
-    can_behind[can_number].pending = true;
-    can_behind[can_number].addr = addr;
-    can_behind[can_number].ts = microsecond_timer_get();
-    can_behind[can_number].tx_bit = tx_bit;
-    can_behind_arm(can_number, can_behind[can_number].ts);
+  if (((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) == 1U) && (q->w_ptr == q->r_ptr) && ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U)) {
+    // the element is free and only a TXBAR write makes it pending again, so the outcome of its last frame is final now:
+    // read it before deciding (the copy before this one may have completed late since can_behind_cancel looked)
+    can_behind_outcome(can_number);
+    if (!can_behind_late) {
+      uint32_t tx_bit = 1UL << ((FDCANx->TXFQS >> FDCAN_TXFQS_TFQPI_Pos) & 0x1FU);
+      can_set_checksum(to_send);
+      can_send(to_send, bus_number, true);  // process_can writes it to tx_bit now
+      can_behind[can_number].pending = true;
+      can_behind[can_number].addr = addr;
+      can_behind[can_number].ts = microsecond_timer_get();
+      can_behind[can_number].tx_bit = tx_bit;
+      can_behind_arm(can_number, can_behind[can_number].ts);
+    }
   }
   EXIT_CRITICAL();
 }

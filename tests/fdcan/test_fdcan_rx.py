@@ -31,6 +31,8 @@ SCENARIOS = (
   "ignored_cancel_goes_out_once",
   "late_deadline_frame_on_the_wire",
   "late_frame_done_before_the_deadline_runs",
+  "no_second_copy_after_a_late_one",
+  "in_time_frame_seen_late_latches",
 )
 
 
