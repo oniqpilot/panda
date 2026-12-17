@@ -11,7 +11,10 @@ FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 // element), else it is dropped, and a copy still pending in the TX FIFO is cancelled when the next frame with the
 // followed address arrives or CAN_BEHIND_DEADLINE_US after the release. The deadline needs no received frame: compare
 // channel (can_number + 1) of the free-running microsecond timer fires it (can_behind_deadline), and every received
-// frame checks it too. A cancel is a TXBCR request: a frame already on the wire still completes.
+// frame checks it too. A cancel is a TXBCR request, written only while the element is still pending (TXBRP), so an
+// idle element never carries a cancel into the next frame. RM0468 says cancellation is "not intended for Tx FIFO
+// operation" (llcan_clear_send resets the core instead): whether the request takes effect is unverified on hardware,
+// and a frame already on the wire still completes.
 // Every path that changes a bus's TX FIFO (process_can from the TX interrupt, can_send from the RX interrupt and from
 // USB/SPI) can preempt the others, so the check and the write each run inside one critical section.
 #define CAN_BEHIND_DEADLINE_US 5000U
@@ -175,7 +178,9 @@ static void can_behind_cancel(uint8_t can_number, uint32_t addr) {
   ENTER_CRITICAL();  // process_can must not put another frame in the element between the check and the cancel
   if (can_behind[can_number].pending &&
       ((addr == can_behind[can_number].addr) || (get_ts_elapsed(microsecond_timer_get(), can_behind[can_number].ts) >= CAN_BEHIND_DEADLINE_US))) {
-    FDCANx->TXBCR = can_behind[can_number].tx_bit;  // no effect if it went out already
+    if ((FDCANx->TXBRP & can_behind[can_number].tx_bit) != 0U) {
+      FDCANx->TXBCR = can_behind[can_number].tx_bit;  // still pending
+    }
     can_behind[can_number].pending = false;
   }
   EXIT_CRITICAL();

@@ -2,8 +2,9 @@
 // FDCAN registers and message RAM mapped at their STM32H725 addresses, with the real can_common queues and the real
 // opendbc safety (Hyundai CAN-FD, Ioniq 9 camera-SCC harness). Linux only (mmap MAP_FIXED at 0x40000000).
 // The core is modelled only as far as the driver reads it: received frames sit in RX FIFO 0 until can_rx takes them, a
-// frame written to the TX FIFO is logged and stays pending (TXFQS full) until the test completes it, and a completion
-// drops a frame whose TXBCR bit is set (cancelled). TIM2, the microsecond timer, raises its compare interrupt through
+// frame written to the TX FIFO is logged and stays pending (TXFQS full, TXBRP) until the test completes it, and a
+// completion drops a frame whose TXBCR bit is set (cancelled). A TXBCR bit stays set until a completion (the pessimistic
+// reading of RM0468), so a cancel written to an idle element would drop the next frame written to it. TIM2, the microsecond timer, raises its compare interrupt through
 // the handler fdcan.h registered when advance() moves the time past an armed compare value.
 // Interrupts: ENTER_CRITICAL / EXIT_CRITICAL keep a depth; a test can arm one "interrupt" that runs at the first
 // preemption point with interrupts enabled (ENTER_CRITICAL at depth 0, EXIT_CRITICAL back to 0, a timer read), so code
@@ -119,7 +120,7 @@ void refresh_can_tx_slots_available(void) {
         WORD_TO_BYTE_ARRAY(&f->data[i * 4U], el->data_word[i]);
       }
       F->TXBAR = 0U;
-      F->TXBCR = 0U;  // a cancel requested before this write was for the element's previous frame
+      F->TXBRP |= 1U;
       F->TXFQS |= FDCAN_TXFQS_TFQF;
     }
   }
@@ -137,6 +138,7 @@ static void tx_done(uint8_t can_number) {
     }
   }
   F->TXBCR = 0U;
+  F->TXBRP = 0U;
   F->TXFQS &= ~FDCAN_TXFQS_TFQF;
   process_can(can_number);
 }
@@ -342,6 +344,7 @@ static void forwarding_unchanged(void) {
   traffic();
   int off_n = tx_n;
   (void)memcpy(off_log, tx_log, sizeof(tx_log));
+  CHECK(TIM2->DIER == 0U);  // off: the deadline compare is never armed
 
   reset(IONIQ_9 | PIGGYBACK);
   traffic();
@@ -360,6 +363,7 @@ static void forwarding_unchanged(void) {
     found = found || same(&tx_log[i], 2U, SPAS2, dat, 32U);
   }
   CHECK(found);
+  CHECK(TIM2->DIER == 0U);  // on, no request: never armed
   report("forwarding_unchanged");
 }
 
@@ -610,6 +614,28 @@ static void cancel_is_not_split(void) {
   report("cancel_is_not_split");
 }
 
+// review r2 follow-up: our frame went out and the element is idle; the next stock frame and the deadline must not
+// write a cancel that the element would carry into the frame forwarded next
+static void nothing_cancelled_once_it_went_out(void) {
+  pending();
+  tx_done(0U);  // went out, nothing queued behind it
+  CHECK(completed(0U, SPAS2) == 1);
+  other(0U, 0x1A0U, 0U);  // a stock frame for bus 2 on bus 0
+  CHECK(cans[0]->TXBCR == 0U);
+  advance(2U * CAN_BEHIND_DEADLINE_US);
+  CHECK(cans[0]->TXBCR == 0U);
+  usb_frame_on_bus_0();
+  uint8_t dat[32];
+  counter++;
+  stock_frame(dat);
+  rx(0U, SPAS2, dat, SPAS2_DLC);  // the next stock frame: checks the followed address
+  CHECK(cans[0]->TXBCR == 0U);
+  tx_done_all();
+  CHECK(completed(0U, 0x1A0U) == 1);
+  CHECK(completed(2U, 0x1A0U) == 1);
+  report("nothing_cancelled_once_it_went_out");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -628,5 +654,6 @@ int main(void) {
   deadline_spares_a_later_frame();
   release_is_not_split();
   cancel_is_not_split();
+  nothing_cancelled_once_it_went_out();
   return (failed == 0) ? 0 : 1;
 }

@@ -26,6 +26,7 @@ SCENARIOS = (
   "deadline_spares_a_later_frame",
   "release_is_not_split",
   "cancel_is_not_split",
+  "nothing_cancelled_once_it_went_out",
 )
 
 
