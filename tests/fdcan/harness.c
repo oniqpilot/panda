@@ -220,6 +220,7 @@ static void set_checksum(uint8_t *dat) {
 }
 
 static uint8_t counter;
+static uint8_t car_can;  // the FDCAN core of logical bus 0: FDCAN3 (2) on a flipped harness
 
 static void stock_frame(uint8_t *dat) {
   (void)memset(dat, 0, 32U);
@@ -233,7 +234,7 @@ static void stock(uint8_t *dat) {
   fake_us += PERIOD_US;
   counter++;
   stock_frame(dat);
-  rx(0U, SPAS2, dat, SPAS2_DLC);
+  rx(car_can, SPAS2, dat, SPAS2_DLC);
 }
 
 static void warm_up(void) {
@@ -281,6 +282,8 @@ static void reset(uint16_t param) {
   irq_when = NULL;
   crit_depth = 0U;
   counter = 0U;
+  car_can = 0U;
+  can_set_orientation(false);
   fake_us = 1000000U;
   safety_redundancy_fault = false;
   (void)set_safety_hooks(SAFETY_HYUNDAI_CANFD, param);
@@ -636,6 +639,30 @@ static void nothing_cancelled_once_it_went_out(void) {
   report("nothing_cancelled_once_it_went_out");
 }
 
+// review r3: on a flipped harness logical bus 0 is FDCAN3, so the deadline is compare channel 3 (CCR3, CC3IE)
+static void deadline_on_a_flipped_harness(void) {
+  reset(IONIQ_9 | PIGGYBACK);
+  can_set_orientation(true);
+  car_can = 2U;
+  warm_up();
+  CHECK(completed(2U, SPAS2) == 10);  // FDCAN3 receives the car side, forwarded to logical bus 2 on FDCAN1
+  TIM2->SR = TIM_SR_CC3IF;  // stale
+  request(LEFT);
+  uint8_t dat[32];
+  stock(dat);
+  CHECK(count(0U, SPAS2) == 1);  // released on FDCAN3 (logical bus 0)
+  CHECK((TIM2->DIER & (TIM_DIER_CC1IE | TIM_DIER_CC2IE | TIM_DIER_CC3IE)) == TIM_DIER_CC3IE);
+  advance(CAN_BEHIND_DEADLINE_US - 100U);
+  CHECK(cans[2]->TXBCR == 0U);
+  advance(200U);  // nothing received on any bus
+  CHECK(cans[2]->TXBCR == 1U);
+  CHECK(cans[0]->TXBCR == 0U);
+  tx_done(2U);
+  CHECK(completed(0U, SPAS2) == 0);
+  CHECK((TIM2->DIER & TIM_DIER_CC3IE) == 0U);
+  report("deadline_on_a_flipped_harness");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -655,5 +682,6 @@ int main(void) {
   release_is_not_split();
   cancel_is_not_split();
   nothing_cancelled_once_it_went_out();
+  deadline_on_a_flipped_harness();
   return (failed == 0) ? 0 : 1;
 }
