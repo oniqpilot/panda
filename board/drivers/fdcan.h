@@ -5,6 +5,20 @@
 
 FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 
+// The frame a safety mode sends right behind a received frame (safety_rx_tx_hook: the Hyundai CAN-FD SPAS2 blinker
+// piggyback) is built from that frame and is stale once a later one is on the bus. So it goes out only when that frame is
+// the newest received (alone in RX FIFO 0) and into an idle transmitter (no frame queued for the bus, a free TX FIFO
+// element), else it is dropped, and a copy still pending in the TX FIFO is cancelled when the next frame with the
+// followed address arrives or CAN_BEHIND_DEADLINE_US after the release (checked on every frame the bus receives).
+#define CAN_BEHIND_DEADLINE_US 5000U
+typedef struct {
+  bool pending;     // the frame is in the TX FIFO (cleared when process_can writes the next one)
+  uint32_t addr;    // address of the frame it follows
+  uint32_t ts;      // release time
+  uint32_t tx_bit;  // its TX FIFO element
+} can_behind_t;
+static can_behind_t can_behind[PANDA_CAN_CNT];
+
 static bool can_set_speed(uint8_t can_number) {
   bool ret = true;
   FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
@@ -123,6 +137,7 @@ void process_can(uint8_t can_number) {
             BYTE_ARRAY_TO_WORD(fifo->data_word[i], &to_send.data[i*4U]);
           }
 
+          can_behind[can_number].pending = false;
           FDCANx->TXBAR = (1UL << tx_index);
 
           // Send back to USB
@@ -148,6 +163,35 @@ void process_can(uint8_t can_number) {
     }
     EXIT_CRITICAL();
   }
+}
+
+static void can_behind_cancel(uint8_t can_number, uint32_t addr) {
+  FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
+  ENTER_CRITICAL();  // process_can must not put another frame in the element between the check and the cancel
+  if (can_behind[can_number].pending &&
+      ((addr == can_behind[can_number].addr) || (get_ts_elapsed(microsecond_timer_get(), can_behind[can_number].ts) >= CAN_BEHIND_DEADLINE_US))) {
+    FDCANx->TXBCR = can_behind[can_number].tx_bit;  // no effect if it went out already
+    can_behind[can_number].pending = false;
+  }
+  EXIT_CRITICAL();
+}
+
+static void can_send_behind(uint8_t can_number, CANPacket_t *to_send, uint32_t addr) {
+  const FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
+  uint8_t bus_number = BUS_NUM_FROM_CAN_NUM(can_number);
+  const can_ring *q = can_queues[bus_number];
+
+  ENTER_CRITICAL();
+  if (((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) == 1U) && (q->w_ptr == q->r_ptr) && ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U)) {
+    uint32_t tx_bit = 1UL << ((FDCANx->TXFQS >> FDCAN_TXFQS_TFQPI_Pos) & 0x1FU);
+    can_set_checksum(to_send);
+    can_send(to_send, bus_number, true);  // process_can writes it to tx_bit now
+    can_behind[can_number].pending = true;
+    can_behind[can_number].addr = addr;
+    can_behind[can_number].ts = microsecond_timer_get();
+    can_behind[can_number].tx_bit = tx_bit;
+  }
+  EXIT_CRITICAL();
 }
 
 // FDFDCANx_IT0 IRQ Handler (RX and errors)
@@ -196,6 +240,8 @@ static void can_rx(uint8_t can_number) {
     }
     can_set_checksum(&to_push);
 
+    can_behind_cancel(can_number, to_push.addr);
+
     // forwarding
     mpu_safety_open();
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
@@ -222,8 +268,7 @@ static void can_rx(uint8_t can_number) {
     }
 
     if (send_behind) {
-      can_set_checksum(&to_send_behind);
-      can_send(&to_send_behind, bus_number, true);
+      can_send_behind(can_number, &to_send_behind, to_push.addr);
     }
 
     #ifdef PANDA_BODY

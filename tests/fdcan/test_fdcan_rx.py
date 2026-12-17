@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""The FDCAN RX interrupt (board/drivers/fdcan.h can_rx and process_can) with the real opendbc safety: harness.c.
+
+Linux runs it natively; elsewhere it runs in an alpine container (docker), since it maps the STM32H725 FDCAN
+addresses with mmap MAP_FIXED.
+"""
+import platform
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+import opendbc
+
+HERE = Path(__file__).parent
+SCENARIOS = (
+  "forwarding_unchanged",
+  "released_on_the_same_bus",
+  "busy_fifo_drops_it",
+  "backlog_drops_it",
+  "newer_frame_received_drops_it",
+  "cancelled_at_the_next_stock_frame",
+  "cancelled_after_the_deadline",
+  "never_cancels_a_later_frame",
+)
+
+
+@unittest.skipUnless(platform.system() == "Linux" or shutil.which("docker"), "needs Linux or docker")
+class TestFdcanRx(unittest.TestCase):
+  def test_scenarios(self):
+    r = subprocess.run([str(HERE / "run.sh"), opendbc.INCLUDE_PATH], capture_output=True, text=True, timeout=600)
+    lines = r.stdout.splitlines()
+    for name in SCENARIOS:
+      with self.subTest(name):
+        self.assertIn(f"PASS {name}", lines, r.stdout + r.stderr)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertEqual(len(lines), len(SCENARIOS), r.stdout)
+
+
+if __name__ == "__main__":
+  unittest.main()

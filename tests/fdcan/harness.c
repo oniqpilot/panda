@@ -1,0 +1,460 @@
+// Host harness for board/drivers/fdcan.h: the real can_rx (RX interrupt) and process_can (TX interrupt) run against the
+// FDCAN registers and message RAM mapped at their STM32H725 addresses, with the real can_common queues and the real
+// opendbc safety (Hyundai CAN-FD, Ioniq 9 camera-SCC harness). Linux only (mmap MAP_FIXED at 0x40000000).
+// The core is modelled only as far as the driver reads it: a received frame sits in RX FIFO 0 element 0 until can_rx
+// takes it, a frame written to the TX FIFO is logged and stays pending (TXFQS full) until the test completes it.
+// Each scenario prints "PASS <name>" or "FAIL <name>: <why>"; test_fdcan_rx.py runs this program.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+
+#define STM32H7
+#include "stm32h725xx.h"
+
+#define ENTER_CRITICAL()
+#define EXIT_CRITICAL()
+#define CAN_INTERRUPT_RATE 16000U
+#define NUM_INTERRUPTS 163U
+#define LED_BLUE 2U
+
+static uint32_t fake_us = 1000000U;
+uint32_t microsecond_timer_get(void) { return fake_us; }
+void print(const char *a) { printf("%s", a); }
+void puth(unsigned int i) { printf("%u", i); }
+
+#include "board/utils.h"
+#include "board/can.h"
+#include "board/health.h"
+#include "board/sys/faults.h"
+#include "board/libc.h"
+#include "board/drivers/drivers.h"
+#include "board/stm32h7/llfdcan_declarations.h"
+
+void fault_safe_state(void) { }
+void mpu_safety_open(void) { }
+void mpu_safety_close(void) { }
+void can_tx_comms_resume_usb(void) { }
+void can_tx_comms_resume_spi(void) { }
+bool llcan_set_speed(FDCAN_GlobalTypeDef *FDCANx, uint32_t speed, uint32_t data_speed, bool non_iso, bool loopback, bool silent) {
+  (void)FDCANx; (void)speed; (void)data_speed; (void)non_iso; (void)loopback; (void)silent;
+  return true;
+}
+bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) { (void)FDCANx; return true; }
+void llcan_clear_send(FDCAN_GlobalTypeDef *FDCANx) { (void)FDCANx; }
+interrupt interrupts[NUM_INTERRUPTS];
+
+#include "opendbc/safety/safety.h"
+#include "board/main_definitions.h"
+#include "board/drivers/can_common.h"
+
+static void rx_taken(void);
+void led_set(uint8_t color, bool enabled) { (void)color; (void)enabled; rx_taken(); }  // called once per received frame
+
+#include "board/drivers/fdcan.h"
+
+// ***************************** the modelled core *****************************
+
+#define RAM_BASE 0x40000000UL
+#define RAM_SIZE 0x10000UL
+
+typedef struct {
+  uint8_t bus;
+  uint32_t addr;
+  uint8_t len;
+  uint8_t data[64];
+} frame_t;
+
+#define LOG_MAX 256
+static frame_t tx_log[LOG_MAX];
+static int tx_n;
+
+static void rx_taken(void) {
+  for (uint8_t c = 0U; c < PANDA_CAN_CNT; c++) {
+    uint32_t fill = cans[c]->RXF0S & FDCAN_RXF0S_F0FL;
+    if (fill > 0U) {  // the core drops the fill level and moves the get index when the frame is acknowledged
+      uint32_t gi = (cans[c]->RXF0S >> FDCAN_RXF0S_F0GI_Pos) & 0x3FU;
+      cans[c]->RXF0S = (fill - 1U) | (((gi + 1U) % FDCAN_RX_FIFO_0_EL_CNT) << FDCAN_RXF0S_F0GI_Pos);
+    }
+  }
+}
+
+static canfd_fifo *element(uint8_t can_number, uint32_t offset) {
+  return (canfd_fifo *)(FDCAN_START_ADDRESS + (can_number * FDCAN_OFFSET) + offset);
+}
+
+// process_can calls this right after it writes a frame to the TX FIFO: log the frame, the element is now pending
+void refresh_can_tx_slots_available(void) {
+  for (uint8_t c = 0U; c < PANDA_CAN_CNT; c++) {
+    FDCAN_GlobalTypeDef *F = cans[c];
+    if (F->TXBAR != 0U) {
+      const canfd_fifo *el = element(c, FDCAN_RX_FIFO_0_EL_CNT * FDCAN_RX_FIFO_0_EL_SIZE);
+      frame_t *f = &tx_log[tx_n++];
+      f->bus = BUS_NUM_FROM_CAN_NUM(c);
+      f->addr = (el->header[0] >> 18) & 0x7FFU;
+      f->len = dlc_to_len[(el->header[1] >> 16) & 0xFU];
+      for (uint32_t i = 0U; i < ((f->len + 3U) / 4U); i++) {
+        WORD_TO_BYTE_ARRAY(&f->data[i * 4U], el->data_word[i]);
+      }
+      F->TXBAR = 0U;
+      F->TXFQS |= FDCAN_TXFQS_TFQF;
+    }
+  }
+}
+
+// the pending TX FIFO element went out (or was cancelled): the TX FIFO empty interrupt
+static void tx_done(uint8_t can_number) {
+  cans[can_number]->TXFQS &= ~FDCAN_TXFQS_TFQF;
+  process_can(can_number);
+}
+
+// every queued frame goes out
+static void tx_done_all(void) {
+  bool busy = true;
+  while (busy) {
+    busy = false;
+    for (uint8_t c = 0U; c < PANDA_CAN_CNT; c++) {
+      const can_ring *q = can_queues[BUS_NUM_FROM_CAN_NUM(c)];
+      if (((cans[c]->TXFQS & FDCAN_TXFQS_TFQF) != 0U) || (q->w_ptr != q->r_ptr)) {
+        tx_done(c);
+        busy = true;
+      }
+    }
+  }
+}
+
+static void put(uint8_t can_number, uint32_t index, uint32_t addr, const uint8_t *data, uint8_t dlc) {
+  canfd_fifo *el = element(can_number, index * FDCAN_RX_FIFO_0_EL_SIZE);
+  el->header[0] = addr << 18;
+  el->header[1] = ((uint32_t)dlc << 16) | (1UL << 21);  // CAN-FD
+  for (uint32_t i = 0U; i < ((dlc_to_len[dlc] + 3U) / 4U); i++) {
+    BYTE_ARRAY_TO_WORD(el->data_word[i], &data[i * 4U]);
+  }
+}
+
+static void rx(uint8_t can_number, uint32_t addr, const uint8_t *data, uint8_t dlc) {
+  put(can_number, 0U, addr, data, dlc);
+  cans[can_number]->RXF0S = 1U;  // one frame, get index 0
+  can_rx(can_number);
+}
+
+// two frames received before the interrupt runs
+static void rx2(uint8_t can_number, uint32_t addr, const uint8_t *data, uint8_t dlc, uint32_t addr2, const uint8_t *data2, uint8_t dlc2) {
+  put(can_number, 0U, addr, data, dlc);
+  put(can_number, 1U, addr2, data2, dlc2);
+  cans[can_number]->RXF0S = 2U;
+  can_rx(can_number);
+}
+
+// ***************************** frames *****************************
+
+#define SPAS2 0x16AU
+#define SPAS2_DLC 13U  // 32 bytes
+#define LEFT 3U
+#define PERIOD_US 20000U
+#define IONIQ_9 (1U | 8U | 1024U)  // EV_GAS | CAMERA_SCC | CANFD_ANGLE_STEERING
+#define PIGGYBACK 8192U
+
+static const uint8_t IDLE_A[29] = {0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x03, 0, 0, 0, 0, 0x10, 0};
+
+static void set_checksum(uint8_t *dat) {
+  CANPacket_t p = {0};
+  p.addr = SPAS2;
+  p.data_len_code = SPAS2_DLC;
+  (void)memcpy(p.data, dat, 32U);
+  uint32_t crc = hyundai_common_canfd_compute_checksum(&p);
+  dat[0] = crc & 0xFFU;
+  dat[1] = crc >> 8;
+}
+
+static uint8_t counter;
+
+static void stock_frame(uint8_t *dat) {
+  (void)memset(dat, 0, 32U);
+  (void)memcpy(&dat[3], IDLE_A, sizeof(IDLE_A));
+  dat[2] = counter;
+  set_checksum(dat);
+}
+
+// the next stock SPAS2 on bus 0, PERIOD_US after the last
+static void stock(uint8_t *dat) {
+  fake_us += PERIOD_US;
+  counter++;
+  stock_frame(dat);
+  rx(0U, SPAS2, dat, SPAS2_DLC);
+}
+
+static void warm_up(void) {
+  uint8_t dat[32];
+  for (int i = 0; i < 10; i++) {
+    stock(dat);
+    tx_done_all();
+  }
+}
+
+// openpilot's request as it comes from USB (can_send with the tx hook)
+static void request(uint8_t blink) {
+  CANPacket_t p = {0};
+  p.addr = SPAS2;
+  p.bus = 0U;
+  p.fd = 1U;
+  p.data_len_code = SPAS2_DLC;
+  p.data[16] = (uint8_t)(blink << 5);
+  set_checksum(p.data);
+  can_set_checksum(&p);
+  can_send(&p, 0U, false);
+}
+
+static void other(uint8_t can_number, uint32_t addr, uint8_t seed) {
+  uint8_t dat[8];
+  for (uint8_t i = 0U; i < 8U; i++) {
+    dat[i] = (uint8_t)(seed + i);
+  }
+  rx(can_number, addr, dat, 8U);
+}
+
+static void reset(uint16_t param) {
+  (void)memset((void *)RAM_BASE, 0, RAM_SIZE);
+  for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
+    can_clear(can_queues[i]);
+  }
+  can_clear(&can_rx_q);
+  (void)memset(can_behind, 0, sizeof(can_behind));
+  (void)memset(tx_log, 0, sizeof(tx_log));
+  tx_n = 0;
+  counter = 0U;
+  fake_us = 1000000U;
+  safety_redundancy_fault = false;
+  (void)set_safety_hooks(SAFETY_HYUNDAI_CANFD, param);
+}
+
+// ***************************** checks *****************************
+
+static int failed;
+static const char *fail_why;
+
+#define CHECK(cond) do { if (!(cond) && (fail_why == NULL)) { fail_why = #cond; } } while (0)
+
+static void report(const char *name) {
+  if (fail_why == NULL) {
+    printf("PASS %s\n", name);
+  } else {
+    printf("FAIL %s: %s\n", name, fail_why);
+    failed++;
+  }
+  fail_why = NULL;
+}
+
+static int count(uint8_t bus, uint32_t addr) {
+  int n = 0;
+  for (int i = 0; i < tx_n; i++) {
+    n += ((tx_log[i].bus == bus) && (tx_log[i].addr == addr)) ? 1 : 0;
+  }
+  return n;
+}
+
+static bool same(const frame_t *f, uint8_t bus, uint32_t addr, const uint8_t *dat, uint8_t len) {
+  return (f->bus == bus) && (f->addr == addr) && (f->len == len) && (memcmp(f->data, dat, len) == 0);
+}
+
+// stock frames and unrelated frames both ways: the TX output, which must not depend on the piggyback
+static void traffic(void) {
+  uint8_t dat[32];
+  for (int i = 0; i < 12; i++) {
+    stock(dat);
+    other(0U, 0x1A0U, (uint8_t)i);        // bus 0 -> 2
+    other(2U, 0x1A0U, (uint8_t)(i + 50)); // bus 2 -> 0
+    other(2U, 0x12AU, (uint8_t)(i + 90)); // camera LFA, blocked from bus 0
+    tx_done_all();
+  }
+}
+
+static void forwarding_unchanged(void) {
+  static frame_t off_log[LOG_MAX];
+  reset(IONIQ_9);
+  traffic();
+  int off_n = tx_n;
+  (void)memcpy(off_log, tx_log, sizeof(tx_log));
+
+  reset(IONIQ_9 | PIGGYBACK);
+  traffic();
+  CHECK(off_n == tx_n);
+  CHECK(memcmp(off_log, tx_log, sizeof(tx_log)) == 0);
+  CHECK(count(0U, SPAS2) == 0);
+  CHECK(count(2U, SPAS2) == 12);
+  CHECK(count(2U, 0x1A0U) == 12);
+  CHECK(count(0U, 0x1A0U) == 12);
+  // stock SPAS2 forwarded unchanged
+  uint8_t dat[32];
+  counter = 12U;
+  stock_frame(dat);
+  bool found = false;
+  for (int i = 0; i < tx_n; i++) {
+    found = found || same(&tx_log[i], 2U, SPAS2, dat, 32U);
+  }
+  CHECK(found);
+  report("forwarding_unchanged");
+}
+
+static void released_on_the_same_bus(void) {
+  reset(IONIQ_9 | PIGGYBACK);
+  warm_up();
+  int before = tx_n;
+  request(LEFT);
+  CHECK(tx_n == before);                       // held, never queued
+  CHECK(can_slots_empty(&can_tx1_q) == (can_tx1_q.fifo_size - 1U));
+  uint8_t dat[32];
+  stock(dat);
+  CHECK(tx_n == (before + 2));
+  if (tx_n == (before + 2)) {
+    CHECK(same(&tx_log[before], 2U, SPAS2, dat, 32U));  // the stock frame forwarded
+    uint8_t want[32];
+    (void)memcpy(want, dat, 32U);
+    want[2] = (uint8_t)(counter + 1U);
+    want[16] = (uint8_t)((want[16] & 0x1FU) | (LEFT << 5));
+    set_checksum(want);
+    CHECK(same(&tx_log[before + 1], 0U, SPAS2, want, 32U));  // right behind it on its own bus
+  }
+  tx_done_all();
+  stock(dat);
+  CHECK(count(0U, SPAS2) == 1);  // one request, one frame
+  report("released_on_the_same_bus");
+}
+
+// review r1 B1: the TX FIFO is busy when the stock frame releases the request
+static void busy_fifo_drops_it(void) {
+  reset(IONIQ_9 | PIGGYBACK);
+  warm_up();
+  request(LEFT);
+  cans[0]->TXFQS |= FDCAN_TXFQS_TFQF;  // another frame is pending on bus 0
+  uint8_t dat[32];
+  stock(dat);
+  CHECK(count(0U, SPAS2) == 0);
+  CHECK(can_slots_empty(&can_tx1_q) == (can_tx1_q.fifo_size - 1U));
+  tx_done(0U);  // the slot frees after the stock frame: nothing stale goes out
+  for (int i = 0; i < 5; i++) {
+    stock(dat);
+    tx_done_all();
+  }
+  CHECK(count(0U, SPAS2) == 0);
+  report("busy_fifo_drops_it");
+}
+
+static void backlog_drops_it(void) {
+  reset(IONIQ_9 | PIGGYBACK);
+  warm_up();
+  request(LEFT);
+  cans[0]->TXFQS |= FDCAN_TXFQS_TFQF;
+  CANPacket_t queued = {0};
+  queued.addr = 0x1A0U;
+  queued.data_len_code = 8U;
+  can_set_checksum(&queued);
+  can_send(&queued, 0U, true);  // waits in the bus 0 queue
+  cans[0]->TXFQS &= ~FDCAN_TXFQS_TFQF;  // TX FIFO free, the queue not yet drained
+  uint8_t dat[32];
+  stock(dat);
+  CHECK(count(0U, SPAS2) == 0);
+  tx_done_all();
+  CHECK(count(0U, 0x1A0U) == 1);
+  CHECK(count(0U, SPAS2) == 0);
+  report("backlog_drops_it");
+}
+
+static void newer_frame_received_drops_it(void) {
+  const uint8_t other8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  uint8_t dat[32];
+  uint8_t dat2[32];
+  for (int next_stock = 0; next_stock < 2; next_stock++) {
+    reset(IONIQ_9 | PIGGYBACK);
+    warm_up();
+    request(LEFT);
+    fake_us += PERIOD_US;
+    counter++;
+    stock_frame(dat);
+    if (next_stock == 1) {
+      counter++;
+      stock_frame(dat2);
+      rx2(0U, SPAS2, dat, SPAS2_DLC, SPAS2, dat2, SPAS2_DLC);
+    } else {
+      rx2(0U, SPAS2, dat, SPAS2_DLC, 0x1A0U, other8, 8U);
+    }
+    tx_done_all();
+    CHECK(count(0U, SPAS2) == 0);
+    CHECK(count(2U, SPAS2) == (11 + next_stock));  // all stock frames still forwarded
+  }
+  report("newer_frame_received_drops_it");
+}
+
+static void pending(void) {
+  reset(IONIQ_9 | PIGGYBACK);
+  warm_up();
+  request(LEFT);
+  uint8_t dat[32];
+  stock(dat);  // released, then stays pending (never completed)
+}
+
+static void cancelled_at_the_next_stock_frame(void) {
+  pending();
+  CHECK(count(0U, SPAS2) == 1);
+  CHECK(cans[0]->TXBCR == 0U);
+  fake_us += 1000U;
+  other(0U, 0x1A0U, 0U);  // lost arbitration: still allowed to go
+  CHECK(cans[0]->TXBCR == 0U);
+  uint8_t dat[32];
+  counter++;
+  stock_frame(dat);
+  rx(0U, SPAS2, dat, SPAS2_DLC);  // the next stock frame, however soon
+  CHECK(cans[0]->TXBCR == 1U);
+  cans[0]->TXBCR = 0U;
+  fake_us += CAN_BEHIND_DEADLINE_US;
+  other(0U, 0x1A0U, 1U);
+  CHECK(cans[0]->TXBCR == 0U);  // cancelled once
+  report("cancelled_at_the_next_stock_frame");
+}
+
+static void cancelled_after_the_deadline(void) {
+  pending();
+  fake_us += CAN_BEHIND_DEADLINE_US - 1U;
+  other(0U, 0x1A0U, 0U);
+  CHECK(cans[0]->TXBCR == 0U);
+  fake_us += 1U;
+  other(2U, 0x1A0U, 0U);  // other buses do not check it
+  CHECK(cans[0]->TXBCR == 0U);
+  other(0U, 0x1A0U, 1U);
+  CHECK(cans[0]->TXBCR == 1U);
+  report("cancelled_after_the_deadline");
+}
+
+static void never_cancels_a_later_frame(void) {
+  pending();
+  tx_done(0U);  // went out
+  CANPacket_t p = {0};
+  p.addr = 0x1A0U;
+  p.data_len_code = 8U;
+  can_set_checksum(&p);
+  can_send(&p, 0U, true);  // the next frame takes the same TX FIFO element, pending
+  CHECK(count(0U, 0x1A0U) == 1);
+  uint8_t dat[32];
+  stock(dat);
+  fake_us += CAN_BEHIND_DEADLINE_US;
+  other(0U, 0x1A0U, 0U);
+  CHECK(cans[0]->TXBCR == 0U);
+  report("never_cancels_a_later_frame");
+}
+
+int main(void) {
+  void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (ram != (void *)RAM_BASE) {
+    printf("FAIL mmap: cannot map the FDCAN registers and message RAM at 0x%lx\n", RAM_BASE);
+    return 2;
+  }
+  forwarding_unchanged();
+  released_on_the_same_bus();
+  busy_fifo_drops_it();
+  backlog_drops_it();
+  newer_frame_received_drops_it();
+  cancelled_at_the_next_stock_frame();
+  cancelled_after_the_deadline();
+  never_cancels_a_later_frame();
+  return (failed == 0) ? 0 : 1;
+}
