@@ -9,8 +9,13 @@ FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 // piggyback) is built from that frame and is stale once a later one is on the bus. So it goes out only when that frame is
 // the newest received (alone in RX FIFO 0) and into an idle transmitter (no frame queued for the bus, a free TX FIFO
 // element), else it is dropped, and a copy still pending in the TX FIFO is cancelled when the next frame with the
-// followed address arrives or CAN_BEHIND_DEADLINE_US after the release (checked on every frame the bus receives).
+// followed address arrives or CAN_BEHIND_DEADLINE_US after the release. The deadline needs no received frame: compare
+// channel (can_number + 1) of the free-running microsecond timer fires it (can_behind_deadline), and every received
+// frame checks it too. A cancel is a TXBCR request: a frame already on the wire still completes.
+// Every path that changes a bus's TX FIFO (process_can from the TX interrupt, can_send from the RX interrupt and from
+// USB/SPI) can preempt the others, so the check and the write each run inside one critical section.
 #define CAN_BEHIND_DEADLINE_US 5000U
+#define CAN_BEHIND_NO_ADDR 0xFFFFFFFFU  // no CAN address: the deadline only
 typedef struct {
   bool pending;     // the frame is in the TX FIFO (cleared when process_can writes the next one)
   uint32_t addr;    // address of the frame it follows
@@ -176,6 +181,30 @@ static void can_behind_cancel(uint8_t can_number, uint32_t addr) {
   EXIT_CRITICAL();
 }
 
+// TIM_DIER_CCxIE and TIM_SR_CCxIF of compare channel (can_number + 1): both are this bit
+static uint32_t can_behind_channel(uint8_t can_number) {
+  uint32_t cc1 = TIM_SR_CC1IF;
+  return cc1 << can_number;
+}
+
+static void can_behind_deadline(void) {
+  for (uint8_t can_number = 0U; can_number < PANDA_CAN_CNT; can_number++) {
+    uint32_t ch = can_behind_channel(can_number);
+    if (((MICROSECOND_TIMER->DIER & ch) != 0U) && ((MICROSECOND_TIMER->SR & ch) != 0U)) {
+      MICROSECOND_TIMER->DIER &= ~ch;
+      MICROSECOND_TIMER->SR = ~ch;
+      can_behind_cancel(can_number, CAN_BEHIND_NO_ADDR);
+    }
+  }
+}
+
+static void can_behind_arm(uint8_t can_number, uint32_t ts) {
+  volatile uint32_t *ccr[PANDA_CAN_CNT] = {&(MICROSECOND_TIMER->CCR1), &(MICROSECOND_TIMER->CCR2), &(MICROSECOND_TIMER->CCR3)};
+  *ccr[can_number] = ts + CAN_BEHIND_DEADLINE_US;
+  MICROSECOND_TIMER->SR = ~can_behind_channel(can_number);
+  MICROSECOND_TIMER->DIER |= can_behind_channel(can_number);
+}
+
 static void can_send_behind(uint8_t can_number, CANPacket_t *to_send, uint32_t addr) {
   const FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
   uint8_t bus_number = BUS_NUM_FROM_CAN_NUM(can_number);
@@ -190,6 +219,7 @@ static void can_send_behind(uint8_t can_number, CANPacket_t *to_send, uint32_t a
     can_behind[can_number].addr = addr;
     can_behind[can_number].ts = microsecond_timer_get();
     can_behind[can_number].tx_bit = tx_bit;
+    can_behind_arm(can_number, can_behind[can_number].ts);
   }
   EXIT_CRITICAL();
 }
@@ -316,6 +346,9 @@ bool can_init(uint8_t can_number) {
   REGISTER_INTERRUPT(FDCAN2_IT1_IRQn, FDCAN2_IT1_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_2)
   REGISTER_INTERRUPT(FDCAN3_IT0_IRQn, FDCAN3_IT0_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_3)
   REGISTER_INTERRUPT(FDCAN3_IT1_IRQn, FDCAN3_IT1_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_3)
+  // at most one per piggyback frame (50 Hz per bus); disabled compare channels raise none
+  REGISTER_INTERRUPT(MICROSECOND_TIMER_IRQ, can_behind_deadline, 1000U, FAULT_INTERRUPT_RATE_CAN_1)
+  nvic_enable(MICROSECOND_TIMER_IRQ);
 
   if (can_number != 0xffU) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);

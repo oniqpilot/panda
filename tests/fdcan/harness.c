@@ -1,8 +1,13 @@
 // Host harness for board/drivers/fdcan.h: the real can_rx (RX interrupt) and process_can (TX interrupt) run against the
 // FDCAN registers and message RAM mapped at their STM32H725 addresses, with the real can_common queues and the real
 // opendbc safety (Hyundai CAN-FD, Ioniq 9 camera-SCC harness). Linux only (mmap MAP_FIXED at 0x40000000).
-// The core is modelled only as far as the driver reads it: a received frame sits in RX FIFO 0 element 0 until can_rx
-// takes it, a frame written to the TX FIFO is logged and stays pending (TXFQS full) until the test completes it.
+// The core is modelled only as far as the driver reads it: received frames sit in RX FIFO 0 until can_rx takes them, a
+// frame written to the TX FIFO is logged and stays pending (TXFQS full) until the test completes it, and a completion
+// drops a frame whose TXBCR bit is set (cancelled). TIM2, the microsecond timer, raises its compare interrupt through
+// the handler fdcan.h registered when advance() moves the time past an armed compare value.
+// Interrupts: ENTER_CRITICAL / EXIT_CRITICAL keep a depth; a test can arm one "interrupt" that runs at the first
+// preemption point with interrupts enabled (ENTER_CRITICAL at depth 0, EXIT_CRITICAL back to 0, a timer read), so code
+// missing a critical section is preempted between its check and its write.
 // Each scenario prints "PASS <name>" or "FAIL <name>: <why>"; test_fdcan_rx.py runs this program.
 #include <stdbool.h>
 #include <stdint.h>
@@ -12,14 +17,29 @@
 #define STM32H7
 #include "stm32h725xx.h"
 
-#define ENTER_CRITICAL()
-#define EXIT_CRITICAL()
 #define CAN_INTERRUPT_RATE 16000U
 #define NUM_INTERRUPTS 163U
 #define LED_BLUE 2U
+#define MICROSECOND_TIMER TIM2
+#define MICROSECOND_TIMER_IRQ TIM2_IRQn
+
+static uint32_t crit_depth;
+static void (*irq_armed)(void);
+static bool (*irq_when)(void);  // NULL: the first preemption point
+static void preempt_point(void) {
+  if ((crit_depth == 0U) && (irq_armed != NULL) && ((irq_when == NULL) || irq_when())) {
+    void (*irq)(void) = irq_armed;
+    irq_armed = NULL;
+    irq();
+  }
+}
+#define ENTER_CRITICAL() do { preempt_point(); crit_depth++; } while (0)
+#define EXIT_CRITICAL() do { crit_depth--; preempt_point(); } while (0)
 
 static uint32_t fake_us = 1000000U;
-uint32_t microsecond_timer_get(void) { return fake_us; }
+uint32_t microsecond_timer_get(void) { preempt_point(); return fake_us; }
+static bool nvic_on[NUM_INTERRUPTS];
+void nvic_enable(IRQn_Type irq) { nvic_on[irq] = true; }
 void print(const char *a) { printf("%s", a); }
 void puth(unsigned int i) { printf("%u", i); }
 
@@ -68,6 +88,8 @@ typedef struct {
 #define LOG_MAX 256
 static frame_t tx_log[LOG_MAX];
 static int tx_n;
+static frame_t done_log[LOG_MAX];  // frames that completed on the bus
+static int done_n;
 
 static void rx_taken(void) {
   for (uint8_t c = 0U; c < PANDA_CAN_CNT; c++) {
@@ -97,15 +119,43 @@ void refresh_can_tx_slots_available(void) {
         WORD_TO_BYTE_ARRAY(&f->data[i * 4U], el->data_word[i]);
       }
       F->TXBAR = 0U;
+      F->TXBCR = 0U;  // a cancel requested before this write was for the element's previous frame
       F->TXFQS |= FDCAN_TXFQS_TFQF;
     }
   }
 }
 
-// the pending TX FIFO element went out (or was cancelled): the TX FIFO empty interrupt
+// the pending TX FIFO element went out, or was dropped if its cancel was requested: the TX FIFO empty interrupt
 static void tx_done(uint8_t can_number) {
-  cans[can_number]->TXFQS &= ~FDCAN_TXFQS_TFQF;
+  FDCAN_GlobalTypeDef *F = cans[can_number];
+  if (((F->TXFQS & FDCAN_TXFQS_TFQF) != 0U) && ((F->TXBCR & 1U) == 0U)) {
+    for (int i = tx_n - 1; i >= 0; i--) {
+      if (tx_log[i].bus == BUS_NUM_FROM_CAN_NUM(can_number)) {
+        done_log[done_n++] = tx_log[i];
+        break;
+      }
+    }
+  }
+  F->TXBCR = 0U;
+  F->TXFQS &= ~FDCAN_TXFQS_TFQF;
   process_can(can_number);
+}
+
+// time passes with no frame received: TIM2 raises a compare interrupt when the time reaches an armed channel
+static void advance(uint32_t us) {
+  for (uint32_t step = 0U; step < us; step += 100U) {
+    fake_us += (us - step) < 100U ? (us - step) : 100U;
+    volatile uint32_t *ccr[3] = {&TIM2->CCR1, &TIM2->CCR2, &TIM2->CCR3};
+    for (uint32_t ch = 0U; ch < 3U; ch++) {
+      uint32_t bit = TIM_SR_CC1IF << ch;
+      if (((TIM2->SR & bit) == 0U) && ((int32_t)(fake_us - *ccr[ch]) >= 0) && ((int32_t)(fake_us - *ccr[ch]) < 100)) {
+        TIM2->SR |= bit;
+      }
+    }
+    if (((TIM2->SR & TIM2->DIER & (7U << 1)) != 0U) && nvic_on[TIM2_IRQn] && (interrupts[TIM2_IRQn].handler != NULL)) {
+      interrupts[TIM2_IRQn].handler();
+    }
+  }
 }
 
 // every queued frame goes out
@@ -222,10 +272,19 @@ static void reset(uint16_t param) {
   (void)memset(can_behind, 0, sizeof(can_behind));
   (void)memset(tx_log, 0, sizeof(tx_log));
   tx_n = 0;
+  done_n = 0;
+  (void)memset(interrupts, 0, sizeof(interrupts));
+  (void)memset(nvic_on, 0, sizeof(nvic_on));
+  irq_armed = NULL;
+  irq_when = NULL;
+  crit_depth = 0U;
   counter = 0U;
   fake_us = 1000000U;
   safety_redundancy_fault = false;
   (void)set_safety_hooks(SAFETY_HYUNDAI_CANFD, param);
+  for (uint8_t c = 0U; c < PANDA_CAN_CNT; c++) {
+    (void)can_init(c);
+  }
 }
 
 // ***************************** checks *****************************
@@ -243,6 +302,14 @@ static void report(const char *name) {
     failed++;
   }
   fail_why = NULL;
+}
+
+static int completed(uint8_t bus, uint32_t addr) {
+  int n = 0;
+  for (int i = 0; i < done_n; i++) {
+    n += ((done_log[i].bus == bus) && (done_log[i].addr == addr)) ? 1 : 0;
+  }
+  return n;
 }
 
 static int count(uint8_t bus, uint32_t addr) {
@@ -442,6 +509,107 @@ static void never_cancels_a_later_frame(void) {
   report("never_cancels_a_later_frame");
 }
 
+// review r2 B1: bus 0 receives nothing for over the deadline (a disturbance), then the controller completes the frame
+static void deadline_without_a_received_frame(void) {
+  reset(IONIQ_9 | PIGGYBACK);
+  warm_up();
+  TIM2->SR = TIM_SR_CC1IF;  // stale: the free-running counter passed an old compare value while the channel was off
+  request(LEFT);
+  uint8_t dat[32];
+  stock(dat);
+  advance(CAN_BEHIND_DEADLINE_US - 100U);
+  CHECK(cans[0]->TXBCR == 0U);
+  advance(200U);  // no frame received on any bus
+  CHECK(cans[0]->TXBCR == 1U);
+  tx_done(0U);    // the bus recovers: the controller would send what is still pending
+  CHECK(completed(0U, SPAS2) == 0);
+  CHECK((TIM2->DIER & TIM_DIER_CC1IE) == 0U);  // one shot
+  report("deadline_without_a_received_frame");
+}
+
+// the frame went out in time: the deadline cancels nothing, not the frame that took its element
+static void deadline_spares_a_later_frame(void) {
+  pending();
+  tx_done(0U);
+  CHECK(completed(0U, SPAS2) == 1);
+  CANPacket_t p = {0};
+  p.addr = 0x1A0U;
+  p.data_len_code = 8U;
+  can_set_checksum(&p);
+  can_send(&p, 0U, true);
+  advance(2U * CAN_BEHIND_DEADLINE_US);
+  CHECK(cans[0]->TXBCR == 0U);
+  tx_done(0U);
+  CHECK(completed(0U, 0x1A0U) == 1);
+  report("deadline_spares_a_later_frame");
+}
+
+// review r2 B4: an interrupt between the release check and the send takes the TX FIFO element
+static void usb_frame_on_bus_0(void) {
+  CANPacket_t p = {0};
+  p.addr = 0x1A0U;
+  p.data_len_code = 8U;
+  can_set_checksum(&p);
+  can_send(&p, 0U, true);
+}
+
+static int forwarded_before;
+static int points_after_forward;
+// the stock frame's forward to bus 2 is logged inside process_can; its EXIT_CRITICAL is the first point after that, the
+// next one is in the release
+static bool in_the_release(void) {
+  if (count(2U, SPAS2) <= forwarded_before) {
+    return false;
+  }
+  points_after_forward++;
+  return points_after_forward >= 2;
+}
+
+static void release_is_not_split(void) {
+  reset(IONIQ_9 | PIGGYBACK);
+  warm_up();
+  request(LEFT);
+  uint8_t dat[32];
+  fake_us += PERIOD_US;
+  counter++;
+  stock_frame(dat);
+  put(0U, 0U, SPAS2, dat, SPAS2_DLC);
+  cans[0]->RXF0S = 1U;
+  forwarded_before = count(2U, SPAS2);
+  points_after_forward = 0;
+  irq_when = in_the_release;
+  irq_armed = usb_frame_on_bus_0;
+  can_rx(0U);
+  CHECK(irq_armed == NULL);  // it ran
+  tx_done_all();
+  // our frame is either sent first, right behind the stock frame, or not at all: never after the USB frame
+  bool ours_after_usb = false;
+  bool usb_seen = false;
+  for (int i = 0; i < done_n; i++) {
+    usb_seen = usb_seen || ((done_log[i].bus == 0U) && (done_log[i].addr == 0x1A0U));
+    ours_after_usb = ours_after_usb || (usb_seen && (done_log[i].bus == 0U) && (done_log[i].addr == SPAS2));
+  }
+  CHECK(usb_seen);
+  CHECK(!ours_after_usb);
+  report("release_is_not_split");
+}
+
+// review r2 B4: our frame completes and the next frame takes its element between the cancel check and the cancel
+static void our_frame_completes_and_the_next_one_is_written(void) {
+  tx_done(0U);  // with the USB frame queued behind ours, process_can writes it
+}
+
+static void cancel_is_not_split(void) {
+  pending();
+  usb_frame_on_bus_0();  // queued behind our pending frame
+  fake_us += CAN_BEHIND_DEADLINE_US;
+  irq_armed = our_frame_completes_and_the_next_one_is_written;
+  other(0U, 0x1A0U, 0U);  // the deadline check on a received frame
+  tx_done_all();
+  CHECK(completed(0U, 0x1A0U) == 1);  // the USB frame is never cancelled
+  report("cancel_is_not_split");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -456,5 +624,9 @@ int main(void) {
   cancelled_at_the_next_stock_frame();
   cancelled_after_the_deadline();
   never_cancels_a_later_frame();
+  deadline_without_a_received_frame();
+  deadline_spares_a_later_frame();
+  release_is_not_split();
+  cancel_is_not_split();
   return (failed == 0) ? 0 : 1;
 }

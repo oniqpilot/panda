@@ -22,6 +22,10 @@ SCENARIOS = (
   "cancelled_at_the_next_stock_frame",
   "cancelled_after_the_deadline",
   "never_cancels_a_later_frame",
+  "deadline_without_a_received_frame",
+  "deadline_spares_a_later_frame",
+  "release_is_not_split",
+  "cancel_is_not_split",
 )
 
 
