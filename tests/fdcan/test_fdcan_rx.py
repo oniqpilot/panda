@@ -30,6 +30,7 @@ SCENARIOS = (
   "deadline_on_a_flipped_harness",
   "ignored_cancel_goes_out_once",
   "late_deadline_frame_on_the_wire",
+  "late_frame_done_before_the_deadline_runs",
 )
 
 

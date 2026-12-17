@@ -14,31 +14,38 @@ FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 // frame checks it too. A cancel is a TXBCR request, written only while the element is still pending (TXBRP), so an
 // idle element never carries a cancel into the next frame. Cancellation is "not intended for Tx FIFO operation"
 // (M_CAN user manual 3.5.7, quoted at llcan_clear_send, which resets the core instead), and a frame already on the wire
-// still completes, so the cancel is not trusted: once the element frees, TXBTO says whether the frame went out anyway
-// (can_behind_outcome, before the next TXBAR write resets it). If it did, a stale frame reached the bus and no
-// piggyback frame is released again until the panda restarts (can_behind_late): at most one per boot.
+// still completes, so the cancel is not trusted. Once the element frees (can_behind_outcome, before the next TXBAR write
+// resets TXBTO), a frame went out late if its cancel was requested and TXBTO says it went out anyway, or if it is first
+// seen gone at or after the deadline (it finished before the deadline's handler ran; the TX FIFO empty interrupt sees an
+// in-time one at once). Then no piggyback frame is released again until the panda restarts (can_behind_late): at most
+// one late frame per boot.
 // Every path that changes a bus's TX FIFO (process_can from the TX interrupt, can_send from the RX interrupt and from
 // USB/SPI) can preempt the others, so the check and the write each run inside one critical section.
 #define CAN_BEHIND_DEADLINE_US 5000U
 #define CAN_BEHIND_NO_ADDR 0xFFFFFFFFU  // no CAN address: the deadline only
 typedef struct {
-  bool pending;     // the frame is in the TX FIFO (cleared when process_can writes the next one)
+  bool pending;     // the frame was put in the TX FIFO and nothing has seen it leave (can_behind_outcome)
   bool cancelled;   // a cancel was requested while it was pending: its outcome is read when the element frees
   uint32_t addr;    // address of the frame it follows
   uint32_t ts;      // release time
   uint32_t tx_bit;  // its TX FIFO element
 } can_behind_t;
 static can_behind_t can_behind[PANDA_CAN_CNT];
-static bool can_behind_late = false;  // a frame went out after its cancel was requested; never cleared
+static bool can_behind_late = false;  // a piggyback frame went out late; never cleared
 
 // called with interrupts disabled, before anything writes TXBAR (which resets TXBTO)
 static void can_behind_outcome(uint8_t can_number) {
   const FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
-  if (can_behind[can_number].cancelled && ((FDCANx->TXBRP & can_behind[can_number].tx_bit) == 0U)) {
-    if ((FDCANx->TXBTO & can_behind[can_number].tx_bit) != 0U) {
+  uint32_t tx_bit = can_behind[can_number].tx_bit;
+  if ((FDCANx->TXBRP & tx_bit) == 0U) {
+    bool sent_anyway = can_behind[can_number].cancelled && ((FDCANx->TXBTO & tx_bit) != 0U);
+    bool seen_late = can_behind[can_number].pending &&
+                     (get_ts_elapsed(microsecond_timer_get(), can_behind[can_number].ts) >= CAN_BEHIND_DEADLINE_US);
+    if (sent_anyway || seen_late) {
       can_behind_late = true;
     }
     can_behind[can_number].cancelled = false;
+    can_behind[can_number].pending = false;
   }
 }
 
@@ -161,7 +168,6 @@ void process_can(uint8_t can_number) {
             BYTE_ARRAY_TO_WORD(fifo->data_word[i], &to_send.data[i*4U]);
           }
 
-          can_behind[can_number].pending = false;
           FDCANx->TXBAR = (1UL << tx_index);
 
           // Send back to USB
@@ -192,12 +198,11 @@ void process_can(uint8_t can_number) {
 static void can_behind_cancel(uint8_t can_number, uint32_t addr) {
   FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
   ENTER_CRITICAL();  // process_can must not put another frame in the element between the check and the cancel
+  can_behind_outcome(can_number);  // pending from here on: still in the element (TXBRP)
   if (can_behind[can_number].pending &&
       ((addr == can_behind[can_number].addr) || (get_ts_elapsed(microsecond_timer_get(), can_behind[can_number].ts) >= CAN_BEHIND_DEADLINE_US))) {
-    if ((FDCANx->TXBRP & can_behind[can_number].tx_bit) != 0U) {
-      FDCANx->TXBCR = can_behind[can_number].tx_bit;  // still pending
-      can_behind[can_number].cancelled = true;
-    }
+    FDCANx->TXBCR = can_behind[can_number].tx_bit;
+    can_behind[can_number].cancelled = true;
     can_behind[can_number].pending = false;
   }
   EXIT_CRITICAL();
@@ -233,7 +238,6 @@ static void can_send_behind(uint8_t can_number, CANPacket_t *to_send, uint32_t a
   const can_ring *q = can_queues[bus_number];
 
   ENTER_CRITICAL();
-  can_behind_outcome(can_number);
   if (!can_behind_late && ((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) == 1U) && (q->w_ptr == q->r_ptr) && ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U)) {
     uint32_t tx_bit = 1UL << ((FDCANx->TXFQS >> FDCAN_TXFQS_TFQPI_Pos) & 0x1FU);
     can_set_checksum(to_send);

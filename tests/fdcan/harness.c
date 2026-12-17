@@ -742,6 +742,24 @@ static void late_deadline_frame_on_the_wire(void) {
   report("late_deadline_frame_on_the_wire");
 }
 
+// review r3 follow-up: the frame starts and completes while another interrupt holds TIM2's handler past the deadline;
+// the TX FIFO empty interrupt is the first to see it gone
+static void late_frame_done_before_the_deadline_runs(void) {
+  pending();
+  advance(CAN_BEHIND_DEADLINE_US - 100U);
+  in_another_irq(100U);  // the compare passes, its handler waits
+  tx_complete(0U);       // out and done exactly at the deadline, before any cancel
+  process_can(0U);       // TX FIFO empty interrupt
+  advance(1U);           // TIM2's handler: nothing left to cancel
+  CHECK(cans[0]->TXBCR == 0U);
+  CHECK(can_behind_late);
+  uint8_t dat[32];
+  request(LEFT);
+  stock(dat);
+  CHECK(count(0U, SPAS2) == 1);
+  report("late_frame_done_before_the_deadline_runs");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -764,5 +782,6 @@ int main(void) {
   deadline_on_a_flipped_harness();
   ignored_cancel_goes_out_once();
   late_deadline_frame_on_the_wire();
+  late_frame_done_before_the_deadline_runs();
   return (failed == 0) ? 0 : 1;
 }
