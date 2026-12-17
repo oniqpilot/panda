@@ -28,6 +28,8 @@ SCENARIOS = (
   "cancel_is_not_split",
   "nothing_cancelled_once_it_went_out",
   "deadline_on_a_flipped_harness",
+  "ignored_cancel_goes_out_once",
+  "late_deadline_frame_on_the_wire",
 )
 
 

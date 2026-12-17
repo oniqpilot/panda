@@ -3,9 +3,11 @@
 // opendbc safety (Hyundai CAN-FD, Ioniq 9 camera-SCC harness). Linux only (mmap MAP_FIXED at 0x40000000).
 // The core is modelled only as far as the driver reads it: received frames sit in RX FIFO 0 until can_rx takes them, a
 // frame written to the TX FIFO is logged and stays pending (TXFQS full, TXBRP) until the test completes it, and a
-// completion drops a frame whose TXBCR bit is set (cancelled). A TXBCR bit stays set until a completion (the pessimistic
-// reading of RM0468), so a cancel written to an idle element would drop the next frame written to it. TIM2, the microsecond timer, raises its compare interrupt through
-// the handler fdcan.h registered when advance() moves the time past an armed compare value.
+// completion drops a frame whose TXBCR bit is set (cancelled, TXBCF) or sends it (TXBTO). A TXBCR bit stays set until
+// a completion (the pessimistic reading), so a cancel written to an idle element would drop the next frame written to it.
+// cancel_ignored models the TX FIFO ignoring TXBCR ("not intended for Tx FIFO operation") or a frame already on the
+// wire: the frame goes out anyway. TIM2, the microsecond timer, sets its compare flags as time passes; advance() runs
+// the handler fdcan.h registered, in_another_irq() does not (an interrupt at the same priority is running).
 // Interrupts: ENTER_CRITICAL / EXIT_CRITICAL keep a depth; a test can arm one "interrupt" that runs at the first
 // preemption point with interrupts enabled (ENTER_CRITICAL at depth 0, EXIT_CRITICAL back to 0, a timer read), so code
 // missing a critical section is preempted between its check and its write.
@@ -121,15 +123,21 @@ void refresh_can_tx_slots_available(void) {
       }
       F->TXBAR = 0U;
       F->TXBRP |= 1U;
+      F->TXBTO &= ~1U;  // a new request resets them
+      F->TXBCF &= ~1U;
       F->TXFQS |= FDCAN_TXFQS_TFQF;
     }
   }
 }
 
 // the pending TX FIFO element went out, or was dropped if its cancel was requested: the TX FIFO empty interrupt
-static void tx_done(uint8_t can_number) {
+static bool cancel_ignored;
+// ... with the TX FIFO empty interrupt still to run
+static void tx_complete(uint8_t can_number) {
   FDCAN_GlobalTypeDef *F = cans[can_number];
-  if (((F->TXFQS & FDCAN_TXFQS_TFQF) != 0U) && ((F->TXBCR & 1U) == 0U)) {
+  bool cancelled = ((F->TXBCR & 1U) != 0U) && !cancel_ignored;
+  if (((F->TXFQS & FDCAN_TXFQS_TFQF) != 0U) && !cancelled) {
+    F->TXBTO |= 1U;
     for (int i = tx_n - 1; i >= 0; i--) {
       if (tx_log[i].bus == BUS_NUM_FROM_CAN_NUM(can_number)) {
         done_log[done_n++] = tx_log[i];
@@ -137,14 +145,19 @@ static void tx_done(uint8_t can_number) {
       }
     }
   }
+  F->TXBCF |= cancelled ? 1U : 0U;
   F->TXBCR = 0U;
   F->TXBRP = 0U;
   F->TXFQS &= ~FDCAN_TXFQS_TFQF;
+}
+
+static void tx_done(uint8_t can_number) {
+  tx_complete(can_number);
   process_can(can_number);
 }
 
-// time passes with no frame received: TIM2 raises a compare interrupt when the time reaches an armed channel
-static void advance(uint32_t us) {
+// time passes with no frame received: TIM2 sets a compare flag when the time reaches an armed channel
+static void timer_runs(uint32_t us, bool irq) {
   for (uint32_t step = 0U; step < us; step += 100U) {
     fake_us += (us - step) < 100U ? (us - step) : 100U;
     volatile uint32_t *ccr[3] = {&TIM2->CCR1, &TIM2->CCR2, &TIM2->CCR3};
@@ -154,10 +167,20 @@ static void advance(uint32_t us) {
         TIM2->SR |= bit;
       }
     }
-    if (((TIM2->SR & TIM2->DIER & (7U << 1)) != 0U) && nvic_on[TIM2_IRQn] && (interrupts[TIM2_IRQn].handler != NULL)) {
+    if (irq && ((TIM2->SR & TIM2->DIER & (7U << 1)) != 0U) && nvic_on[TIM2_IRQn] && (interrupts[TIM2_IRQn].handler != NULL)) {
       interrupts[TIM2_IRQn].handler();
     }
   }
+}
+
+// ... and its interrupt runs as soon as it is raised
+static void advance(uint32_t us) {
+  timer_runs(us, true);
+}
+
+// ... while another interrupt at the same priority runs, so TIM2's waits
+static void in_another_irq(uint32_t us) {
+  timer_runs(us, false);
 }
 
 // every queued frame goes out
@@ -273,6 +296,8 @@ static void reset(uint16_t param) {
   }
   can_clear(&can_rx_q);
   (void)memset(can_behind, 0, sizeof(can_behind));
+  can_behind_late = false;
+  cancel_ignored = false;
   (void)memset(tx_log, 0, sizeof(tx_log));
   tx_n = 0;
   done_n = 0;
@@ -531,6 +556,15 @@ static void deadline_without_a_received_frame(void) {
   tx_done(0U);    // the bus recovers: the controller would send what is still pending
   CHECK(completed(0U, SPAS2) == 0);
   CHECK((TIM2->DIER & TIM_DIER_CC1IE) == 0U);  // one shot
+  CHECK(!can_behind_late);  // cancelled: nothing stale went out
+  request(LEFT);
+  stock(dat);
+  CHECK(count(0U, SPAS2) == 2);  // the next stock frame releases again
+  tx_done(0U);                   // and that one goes out in time: no latch
+  request(LEFT);
+  stock(dat);
+  CHECK(!can_behind_late);
+  CHECK(count(0U, SPAS2) == 3);
   report("deadline_without_a_received_frame");
 }
 
@@ -663,6 +697,51 @@ static void deadline_on_a_flipped_harness(void) {
   report("deadline_on_a_flipped_harness");
 }
 
+// review r3 B1: the TX FIFO ignores the cancel. The stale frame goes out once, then nothing is released again
+static void ignored_cancel_goes_out_once(void) {
+  pending();
+  cancel_ignored = true;
+  advance(CAN_BEHIND_DEADLINE_US + 100U);
+  CHECK(cans[0]->TXBCR == 1U);
+  usb_frame_on_bus_0();  // queued behind it: process_can looks while it is still pending
+  CHECK(!can_behind_late);
+  tx_done(0U);  // the controller sends it anyway (old payload and counter), then the USB frame is written
+  CHECK(completed(0U, SPAS2) == 1);
+  CHECK(can_behind_late);  // read before the USB frame's TXBAR reset TXBTO
+  tx_done_all();
+  CHECK(completed(0U, 0x1A0U) == 1);
+  uint8_t dat[32];
+  for (int i = 0; i < 5; i++) {
+    request(LEFT);
+    stock(dat);
+    tx_done_all();
+  }
+  CHECK(count(0U, SPAS2) == 1);    // latched: never released again
+  CHECK(count(2U, SPAS2) == 16);   // forwarding unchanged (10 warm-up, 1 pending, 5 since)
+  report("ignored_cancel_goes_out_once");
+}
+
+// review r3 B1: an unrelated interrupt at the same priority spans the compare and the controller starts the frame before
+// TIM2's handler runs; the cancel cannot take it off the wire
+static void late_deadline_frame_on_the_wire(void) {
+  pending();
+  advance(CAN_BEHIND_DEADLINE_US - 100U);
+  in_another_irq(300U);  // the compare passes, its handler waits
+  CHECK(cans[0]->TXBCR == 0U);
+  cancel_ignored = true;  // the bus is free: our frame is on the wire
+  advance(1U);            // the other interrupt returns: TIM2's runs
+  CHECK(cans[0]->TXBCR == 1U);
+  tx_complete(0U);  // it went out; the TX FIFO empty interrupt waits behind the next RX interrupt
+  CHECK(completed(0U, SPAS2) == 1);
+  uint8_t dat[32];
+  request(LEFT);
+  stock(dat);  // the release reads the outcome first
+  CHECK(can_behind_late);
+  CHECK(count(0U, SPAS2) == 1);
+  process_can(0U);
+  report("late_deadline_frame_on_the_wire");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -683,5 +762,7 @@ int main(void) {
   cancel_is_not_split();
   nothing_cancelled_once_it_went_out();
   deadline_on_a_flipped_harness();
+  ignored_cancel_goes_out_once();
+  late_deadline_frame_on_the_wire();
   return (failed == 0) ? 0 : 1;
 }
