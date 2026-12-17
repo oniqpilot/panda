@@ -161,13 +161,16 @@ bool can_check_checksum(CANPacket_t *packet) {
 
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
+  bool held = false;
   if (!tx_allowed) {
     mpu_safety_open();
     tx_allowed = safety_tx_hook(to_push) != 0;
+    held = tx_allowed && safety_tx_held(to_push);
     mpu_safety_close();
   }
   if (tx_allowed) {
-    if (bus_number < PANDA_CAN_CNT) {
+    // a held frame stays with the safety mode, which sends it itself (safety_rx_tx_hook)
+    if (!held && (bus_number < PANDA_CAN_CNT)) {
       // add CAN packet to send queue
       tx_buffer_overflow += can_push(can_queues[bus_number], to_push) ? 0U : 1U;
       process_can(CAN_NUM_FROM_BUS_NUM(bus_number));

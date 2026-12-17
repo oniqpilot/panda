@@ -200,6 +200,9 @@ static void can_rx(uint8_t can_number) {
     mpu_safety_open();
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
+    // a frame the safety mode sends right behind this one on the same bus (Hyundai CAN-FD SPAS2 blinker piggyback)
+    CANPacket_t to_send_behind;
+    bool send_behind = safety_rx_tx_hook(&to_push, &to_send_behind);
     mpu_safety_close();
     if (bus_fwd_num >= 0) {
       CANPacket_t to_send;
@@ -216,6 +219,11 @@ static void can_rx(uint8_t can_number) {
 
       can_send(&to_send, bus_fwd_num, true);
       can_health[can_number].total_fwd_cnt += 1U;
+    }
+
+    if (send_behind) {
+      can_set_checksum(&to_send_behind);
+      can_send(&to_send_behind, bus_number, true);
     }
 
     #ifdef PANDA_BODY
