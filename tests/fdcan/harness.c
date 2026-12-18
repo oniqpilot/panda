@@ -918,6 +918,52 @@ static void accepted_host_frame_sent_however_late(void) {
   report("accepted_host_frame_sent_however_late");
 }
 
+// PM ruling (2), through the real RX interrupt, safety hooks and process_can: an MDPS copy the safety hook accepted
+// (which keeps the real MDPS from the camera) goes out on bus 2 however long bus 2 is held, never dropped
+static void canfd24(uint32_t addr, uint8_t *dat) {
+  CANPacket_t p = {0};
+  p.addr = addr;
+  p.data_len_code = 12U;  // 24 bytes
+  (void)memcpy(p.data, dat, 24U);
+  uint32_t crc = hyundai_common_canfd_compute_checksum(&p);
+  dat[0] = crc & 0xFFU;
+  dat[1] = crc >> 8;
+}
+
+static void accepted_mdps_copy_sent_however_late(void) {
+  reset(IONIQ_9);
+  uint8_t cam[24] = {0};
+  cam[2] = 1U;          // counter
+  cam[3] = 1U << 4;     // ADAS_ActvACILvl2Sta 1: the camera's request
+  canfd24(0xCBU, cam);
+  rx(2U, 0xCBU, cam, 12U);
+  uint8_t mdps[24] = {0};
+  mdps[2] = 1U;
+  mdps[18] = 1U;        // MDPS_ADASAciActvSta_Lv2 1
+  canfd24(0xEAU, mdps);
+  rx(car_can, 0xEAU, mdps, 12U);
+  other(car_can, 0x100U, 1U);  // forwarded to bus 2: sits in its TX FIFO, bus 2 is busy
+  CANPacket_t copy = {0};
+  copy.addr = 0xEAU;
+  copy.bus = 2U;
+  copy.fd = 1U;
+  copy.data_len_code = 12U;
+  (void)memcpy(copy.data, mdps, 24U);  // the real frame, the camera's request (1) in the Lv2 nibble
+  can_set_checksum(&copy);
+  int blocked = (int)safety_tx_blocked;
+  can_send(&copy, 2U, false);
+  CHECK((int)safety_tx_blocked == blocked);       // the hook accepted it
+  CHECK(safety_fwd_hook(0, 0xEA) == -1);           // so the real MDPS is kept from the camera
+  CHECK(count(2U, 0xEAU) == 0);                    // queued behind the busy FIFO
+  advance(200000U);                                // bus 2 held 200 ms
+  CHECK(can_tx_head_waited_too_long(2U));          // new bus-2 writes are refused now
+  tx_done(2U);
+  CHECK(count(2U, 0xEAU) == 1);                    // the accepted copy still goes
+  tx_done(2U);
+  CHECK(completed(2U, 0xEAU) == 1);
+  report("accepted_mdps_copy_sent_however_late");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -945,5 +991,6 @@ int main(void) {
   in_time_frame_seen_late_latches();
   forwarding_backlog_leaves_host_room();
   accepted_host_frame_sent_however_late();
+  accepted_mdps_copy_sent_however_late();
   return (failed == 0) ? 0 : 1;
 }
