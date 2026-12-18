@@ -235,7 +235,7 @@ extern uint8_t spi_buf_tx[SPI_BUF_SIZE];
 extern uint16_t spi_error_count;
 extern uint32_t spi_can_tx_nack_count;
 
-void can_tx_comms_resume_spi(void);
+int comms_can_tx_stats(uint8_t *resp);
 void spi_init(void);
 
 // ******************** debug ********************

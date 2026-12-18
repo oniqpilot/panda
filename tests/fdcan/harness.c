@@ -60,7 +60,6 @@ void fault_safe_state(void) { }
 void mpu_safety_open(void) { }
 void mpu_safety_close(void) { }
 void can_tx_comms_resume_usb(void) { }
-void can_tx_comms_resume_spi(void) { }
 bool llcan_set_speed(FDCAN_GlobalTypeDef *FDCANx, uint32_t speed, uint32_t data_speed, bool non_iso, bool loopback, bool silent) {
   (void)FDCANx; (void)speed; (void)data_speed; (void)non_iso; (void)loopback; (void)silent;
   return true;

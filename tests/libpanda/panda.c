@@ -25,6 +25,7 @@ can_ring *tx2_q = &can_tx2_q;
 can_ring *tx3_q = &can_tx3_q;
 
 #include "comms_definitions.h"
+extern uint32_t spi_can_tx_nack_count;  // drivers/spi.h, included below
 #include "can_comms.h"
 
 // the real SPI endpoint handler (board/drivers/spi.h): only endpoint 3, the host's CAN TX writes, is driven here

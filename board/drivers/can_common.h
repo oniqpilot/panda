@@ -140,9 +140,11 @@ void can_set_orientation(bool flipped) {
   bus_config[2].can_num_lookup = flipped ? 0U : 2U;
 }
 
-// A host write is refused (SPI NACK, USB NAK) until every TX queue can take a full write. Forwarded frames must never be
-// what closes that gate: a backed-up bus (bus 2 forwarding behind a slow camera bus) would then stop host TX on every
-// bus, the car's control frames included. So forwarding never fills the last CAN_TX_HOST_RESERVE slots of a queue: past
+// A host write is refused until there's room for it: over SPI (NACK) until each bus it has frames for can take them all,
+// over USB (NAK) until every TX queue can take a full write. Forwarded frames must never be what leaves no room: a
+// backed-up bus (bus 2 forwarding behind a slow camera bus) would then stop host TX, the car's control frames on the
+// other buses included, since each write carries frames for several. So forwarding never fills the last
+// CAN_TX_HOST_RESERVE slots of a queue: past
 // that depth a forwarded frame is dropped and counted (can_tx_fwd_drop), and the host keeps a full SPI write plus one
 // control cycle of its own frames.
 #define CAN_TX_HOST_RESERVE (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER + 16U)

@@ -11,11 +11,13 @@ Forwarding goes through can_forward; on a build from before it existed, through 
 then, so the same tests run against that build and show the stall.
 """
 import ctypes
+import re
 import unittest
+from pathlib import Path
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.structs import CarParams
-from panda import pack_can_buffer
+from panda import Panda, pack_can_buffer
 from panda.tests.libpanda import libpanda_py
 
 lpp = libpanda_py.libpanda
@@ -53,10 +55,19 @@ def forward(addr, bus, dat=FD):
     lpp.can_send(pkt, bus, True)
 
 
+def packed(frames):
+  """(addr, dat, bus) frames as one host write"""
+  return b"".join(bytes(c) for c in pack_can_buffer(frames))
+
+
 def spi_write(frames):
   """one host write, (addr, dat, bus) each, through SPI endpoint 3: True if ACKed (queued), False if NACKed"""
-  buf = bytes(pack_can_buffer(frames)[0])
+  buf = packed(frames)
   return lpp.spi_can_tx_write(buf, len(buf))
+
+
+def addrs(q):
+  return [a for a, _ in drain(q)]
 
 
 def fill(bus, leave=0):
@@ -130,22 +141,73 @@ class TestCanTxStarvation(unittest.TestCase):
     forward(0x100, 2)
     self.assertEqual(CAPACITY, depth(2))
 
-  def test_full_bus_does_not_hold_up_other_buses(self):
+  def test_write_with_a_frame_for_a_full_bus_is_refused_whole(self):
     # bus 2 doesn't drain at all (camera gone): the host's own copies fill it
     self.assertTrue(fill(2))
     self.assertFalse(lpp.can_tx_check_min_slots_free(SPI_WRITE))
     overflow = TX_BUFFER_OVERFLOW.value
     nacks = SPI_NACKS.value
-    # a write for bus 2 alone is still held back: the host retries, nothing is lost
+    # the control write carries a bus-2 copy: refused whole, so its bus-0 frames are never ACKed and then lost
     self.assertFalse(spi_write([(0xEA, FD, 2)]))
-    # a write with bus-0 frames goes in; its bus-2 copy is dropped and counted
-    self.assertTrue(spi_write(control_write()))
-    self.assertEqual([(0x1A0, 0), (0xCB, 0), (0x12A, 0)], drain(lpp.tx1_q))
+    self.assertFalse(spi_write(control_write()))
+    self.assertEqual([], drain(lpp.tx1_q))
     self.assertEqual(CAPACITY, depth(2))
-    self.assertEqual(overflow + 1, TX_BUFFER_OVERFLOW.value)
+    self.assertEqual(overflow, TX_BUFFER_OVERFLOW.value)
+    self.assertEqual(nacks + 2, SPI_NACKS.value)
     s = stats()
-    self.assertEqual(1, s.host_drop[2] - self.base.host_drop[2])
-    self.assertEqual(nacks + 1, SPI_NACKS.value)
+    self.assertEqual(0, sum(s.host_drop) - sum(self.base.host_drop))
+    # a write for bus 0 alone still goes in: the full bus 2 holds up only writes with frames for it
+    self.assertTrue(spi_write(control_write()[:3]))
+    self.assertEqual([(0x1A0, 0), (0xCB, 0), (0x12A, 0)], drain(lpp.tx1_q))
+
+  def test_mixed_write_is_never_acked_while_dropping_control_frames(self):
+    # review r1: one slot left on bus 0, room on bus 2. The bus-2 copy used to make the write admissible, the first
+    # bus-0 frame took the last slot and the other two were dropped, behind an ACK, so the host never resent them
+    self.assertTrue(fill(0, leave=1))
+    overflow = TX_BUFFER_OVERFLOW.value
+    self.assertFalse(spi_write(control_write()))
+    self.assertEqual(CAPACITY - 1, depth(0))
+    self.assertEqual(0, depth(2))
+    self.assertEqual(overflow, TX_BUFFER_OVERFLOW.value)
+    # bus 0 drains two frames: now all three fit, and the retried write goes in whole
+    pkt = libpanda_py.CANPacket()
+    for _ in range(2):
+      self.assertTrue(lpp.can_pop(lpp.tx1_q, ctypes.byref(pkt)))
+    self.assertTrue(spi_write(control_write()))
+    self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q)[-3:])
+    self.assertEqual([0xEA], addrs(lpp.tx3_q))
+    self.assertEqual(overflow, TX_BUFFER_OVERFLOW.value)
+
+  def test_write_larger_than_a_queue_has_room_for_is_refused(self):
+    # every queue has room for a full write (the old fast path), but this write has more frames than bus 0 has room
+    # for: small frames, so one SPI write holds more than MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER of them
+    self.assertTrue(fill(0, leave=SPI_WRITE))
+    self.assertTrue(lpp.can_tx_check_min_slots_free(SPI_WRITE))
+    overflow = TX_BUFFER_OVERFLOW.value
+    self.assertFalse(spi_write([(0x100 + i, b"", 0) for i in range(SPI_WRITE + 1)]))
+    self.assertEqual(CAPACITY - SPI_WRITE, depth(0))
+    self.assertTrue(spi_write([(0x100 + i, b"", 0) for i in range(SPI_WRITE)]))
+    self.assertEqual(CAPACITY, depth(0))
+    self.assertEqual(overflow, TX_BUFFER_OVERFLOW.value)
+
+  def test_start_of_a_split_frame_goes_in_while_another_bus_is_full(self):
+    # review r1: bus 0 full, bus 2 empty. The first part of a bus-2 frame completes no frame; it used to be NACKed
+    # for as long as bus 0 stayed full, and the host can't send the rest before it's ACKed
+    self.assertTrue(fill(0))
+    one_bus2 = packed([(0xEA, FD, 2)])
+    self.assertTrue(lpp.spi_can_tx_write(one_bus2[:10], 10))
+    self.assertTrue(lpp.spi_can_tx_write(one_bus2[10:], len(one_bus2) - 10))
+    self.assertEqual([0xEA], addrs(lpp.tx3_q))
+
+  def test_split_frame_for_a_full_bus_waits_for_room(self):
+    self.assertTrue(fill(2))
+    one_bus2 = packed([(0xEA, FD, 2)])
+    self.assertTrue(lpp.spi_can_tx_write(one_bus2[:10], 10))       # only buffered, takes no slot
+    self.assertFalse(lpp.spi_can_tx_write(one_bus2[10:], len(one_bus2) - 10))  # completes a frame bus 2 can't take
+    pkt = libpanda_py.CANPacket()
+    self.assertTrue(lpp.can_pop(lpp.tx3_q, ctypes.byref(pkt)))
+    self.assertTrue(lpp.spi_can_tx_write(one_bus2[10:], len(one_bus2) - 10))
+    self.assertEqual(0xEA, addrs(lpp.tx3_q)[-1])
 
   def test_frame_for_a_full_queue_never_reaches_the_safety_hook(self):
     self.assertTrue(fill(2))
@@ -175,9 +237,9 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertTrue(fill(2, leave=1))
     one_bus2 = bytes(pack_can_buffer([(0xEA, FD, 2)])[0])
     one_bus0 = bytes(pack_can_buffer([(0x1A0, FD, 0)])[0])
-    # nothing completes in a write that's only the start of a frame: no bus has room for "its" frames
-    self.assertFalse(lpp.can_tx_write_admissible(one_bus2[:10], 10))
-    # the first part of a bus-2 frame goes in only together with something that fits; here, nothing does
+    # nothing completes in a write that's only the start of a frame: it needs no room
+    self.assertTrue(lpp.can_tx_write_admissible(one_bus2[:10], 10))
+    # with a bus-0 frame in front, it needs room on bus 0
     self.assertFalse(lpp.spi_can_tx_write(one_bus0 + one_bus2[:10], len(one_bus0) + 10))
     # a bus-2 frame that fits, then the start of the next one
     self.assertTrue(lpp.spi_can_tx_write(one_bus2 + one_bus2[:10], len(one_bus2) + 10))
@@ -192,12 +254,12 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertEqual(CAPACITY, depth(2))
 
   def test_frames_for_other_buses_need_no_room(self):
-    # bus 3 does not exist: its frames need no slot (can_send drops them), and a write of only those goes in
+    # bus 3 does not exist: its frames need no slot (can_send drops them, as it always has)
     self.assertTrue(fill(0))
-    buf = bytes(pack_can_buffer([(0x1A0, FD, 3)])[0])
-    self.assertFalse(lpp.can_tx_write_admissible(buf, len(buf)))
-    buf = bytes(pack_can_buffer([(0x1A0, FD, 3), (0x2A0, FD, 1)])[0])
-    self.assertTrue(lpp.can_tx_write_admissible(buf, len(buf)))
+    for frames, ok in (([(0x1A0, FD, 3)], True), ([(0x1A0, FD, 3), (0x2A0, FD, 1)], True),
+                       ([(0x1A0, FD, 3), (0x2A0, FD, 0)], False)):
+      buf = packed(frames)
+      self.assertEqual(ok, lpp.can_tx_write_admissible(buf, len(buf)), frames)
 
   def test_max_depth_window(self):
     for i in range(50):
@@ -210,6 +272,70 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertEqual(10, s.depth[1])
     s = stats()
     self.assertEqual(10, s.max_depth[1])  # a new window starts at the depth it was read at
+
+
+MAIN_COMMS = Path(__file__).resolve().parents[2] / "board" / "main_comms.h"
+
+
+class ControlHandle:
+  """a Panda handle whose control reads go through the firmware's own comms_control_handler switch (main_comms.h):
+  the request number picks the case, the case's resp_len = <function>(resp) is called in libpanda. main_comms.h itself
+  needs the board's registers, so it can't be compiled here; its cases are read from the source instead"""
+
+  CASE = re.compile(r"case\s+(0x[0-9a-fA-F]+)U?\s*:(.*?)break;", re.S)
+  CALL = re.compile(r"resp_len\s*=\s*(\w+)\(resp\);")
+
+  def __init__(self):
+    self.cases = {}
+    for req, body in self.CASE.findall(MAIN_COMMS.read_text()):
+      call = self.CALL.search(body)
+      if call is not None:
+        self.cases[int(req, 16)] = call.group(1)
+
+  def controlRead(self, request_type, request, value, index, length, timeout=0):
+    assert request_type == Panda.REQUEST_IN
+    func = getattr(lpp, self.cases[request])  # KeyError: no such control request in the firmware
+    resp = ctypes.create_string_buffer(64)  # USBPACKET_MAX_SIZE
+    n = func(resp)
+    assert n == length, f"0xc7 answers {n} bytes, Panda.can_tx_stats reads {length}"
+    return resp.raw[:n]
+
+
+class TestCanTxStatsRequest(unittest.TestCase):
+  def setUp(self):
+    lpp.comms_can_reset()
+    for q in (lpp.rx_q, *TX_QUEUES):
+      drain(q)
+    self.panda = Panda.__new__(Panda)  # no device: only the handle is used
+    self.panda._handle = ControlHandle()
+
+  def test_stats_through_control_request(self):
+    lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
+    base = self.panda.can_tx_stats()
+    # different numbers in every field, so a field decoded from the wrong place shows
+    for i in range(3):
+      lpp.can_send(libpanda_py.make_CANPacket(0x100 + i, 0, FD), 0, False)
+    for i in range(40):
+      forward(0x200 + i, 1)
+    pkt = libpanda_py.CANPacket()
+    for _ in range(15):
+      lpp.can_pop(lpp.tx2_q, ctypes.byref(pkt))
+    for i in range(FWD_MAX + 7):
+      forward(0x300 + (i % 0x80), 2)
+    self.assertTrue(fill(2))
+    for _ in range(5):
+      lpp.can_send(libpanda_py.make_CANPacket(0xEA, 2, FD), 2, False)  # full: dropped
+    for _ in range(4):
+      self.assertFalse(spi_write([(0xEA, FD, 2)]))  # NACKed
+
+    s = self.panda.can_tx_stats()
+    self.assertEqual([3, 25, CAPACITY], s["depth"])
+    self.assertEqual([3, 40, CAPACITY], s["max_depth"])
+    self.assertEqual([0, 0, 7], [a - b for a, b in zip(s["fwd_drop"], base["fwd_drop"], strict=True)])
+    self.assertEqual([0, 0, 5], [a - b for a, b in zip(s["host_drop"], base["host_drop"], strict=True)])
+    self.assertEqual(4, s["spi_nack"] - base["spi_nack"])
+    # reading starts a new max_depth window
+    self.assertEqual([3, 25, CAPACITY], self.panda.can_tx_stats()["max_depth"])
 
 
 class Seg30LoadModel:

@@ -94,6 +94,7 @@ for name, argtypes, restype in (
   ("can_forward", [ctypes.POINTER(CANPacket), ctypes.c_uint8], None),
   ("can_tx_write_admissible", [ctypes.c_char_p, ctypes.c_uint32], ctypes.c_bool),
   ("can_tx_stats_take", [ctypes.POINTER(CanTxStats)], None),
+  ("comms_can_tx_stats", [ctypes.c_char_p], ctypes.c_int),
 ):
   if hasattr(libpanda, name):  # a test can run against a build from before these existed
     func = getattr(libpanda, name)

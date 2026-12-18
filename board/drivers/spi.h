@@ -61,8 +61,6 @@ void llspi_init(void);
 void llspi_queue(const uint8_t *tx, uint16_t tx_len);
 uint16_t llspi_rx_count(void);
 
-static bool spi_can_tx_ready = false;
-
 // Handle one endpoint. Returns whether to ACK, and writes the response data length
 static bool spi_handle_endpoint(uint8_t endpoint, const uint8_t *data, uint16_t data_len, uint16_t max_resp_len,
                                 uint8_t *resp, uint16_t *resp_len) {
@@ -83,11 +81,9 @@ static bool spi_handle_endpoint(uint8_t endpoint, const uint8_t *data, uint16_t 
     comms_endpoint2_write(data, data_len);
     ack = true;
   } else if (endpoint == 3U) {
-    // NACK while the write doesn't fit, the host retries. spi_can_tx_ready: every TX queue can take a full write.
-    // Otherwise it goes in if one of its buses has room for all of its frames, so a backed-up bus never holds up
-    // another bus's frames (its own are dropped by can_send), while a write to that bus alone is still held back.
-    if (spi_can_tx_ready || can_tx_write_admissible(data, data_len)) {
-      spi_can_tx_ready = false;
+    // ACK only if every frame in the write fits in its queue; otherwise NACK and the host retries the whole write.
+    // Only the write's own buses count, so a backed-up bus never holds up writes for the others
+    if (can_tx_write_admissible(data, data_len)) {
       comms_can_write(data, data_len);
       ack = true;
     } else {
@@ -197,10 +193,6 @@ void spi_init(void) {
   // kick off the first read
   spi_buf_ready[0] = SPI_SLAVE_READY;
   llspi_queue(spi_buf_ready, 1U);
-}
-
-void can_tx_comms_resume_spi(void) {
-  spi_can_tx_ready = true;
 }
 
 #endif  // BOARD_DRIVERS_SPI_H

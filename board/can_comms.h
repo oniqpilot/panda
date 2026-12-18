@@ -129,11 +129,12 @@ void comms_can_write(const uint8_t *data, uint32_t len) {
   refresh_can_tx_slots_available();
 }
 
-// Whether a host write may go in while some TX queue can't take a full write: true if one of the buses it has frames
-// for has room for all of them. Frames for the other buses are dropped by can_send if their queue is full, so one
-// backed-up bus never holds up another bus's frames, while a write to a full bus alone is refused (the host retries).
-// Walks the write as comms_can_write does, counting the frames it completes: a frame split across writes counts in
-// the write that completes it.
+// Whether a host write may go in: true if every bus it completes frames for has room for all of them, so an ACKed
+// write never loses a frame to a full queue, and a refused one is retried whole by the host. Only the buses the write
+// has frames for count, so one backed-up bus never holds up writes for the others. A write that completes no frame
+// (the start of a frame split across writes) always goes in: it only fills can_write_buffer, and the host can't send
+// the rest until it's ACKed. Walks the write as comms_can_write does: a split frame counts in the write that
+// completes it.
 bool can_tx_write_admissible(const uint8_t *data, uint32_t len) {
   uint32_t frames[PANDA_CAN_CNT] = {0U, 0U, 0U};
   uint32_t pos = 0U;
@@ -158,13 +159,22 @@ bool can_tx_write_admissible(const uint8_t *data, uint32_t len) {
     pos += pckt_len;
   }
 
-  bool admissible = false;
+  bool admissible = true;
   for (uint8_t bus = 0U; bus < PANDA_CAN_CNT; bus++) {
-    if ((frames[bus] > 0U) && (can_slots_empty(can_queues[bus]) >= frames[bus])) {
-      admissible = true;
+    if (can_slots_empty(can_queues[bus]) < frames[bus]) {
+      admissible = false;
     }
   }
   return admissible;
+}
+
+// control request 0xc7: CAN TX queue stats by bus and the SPI CAN TX NACK count, as can_tx_stats_t
+int comms_can_tx_stats(uint8_t *resp) {
+  can_tx_stats_t stats = {0};
+  can_tx_stats_take(&stats);
+  stats.spi_nack = spi_can_tx_nack_count;
+  (void)memcpy(resp, (uint8_t *)&stats, sizeof(stats));
+  return (int)sizeof(stats);
 }
 
 void comms_can_reset(void) {
@@ -178,9 +188,6 @@ void comms_can_reset(void) {
 void refresh_can_tx_slots_available(void) {
   if (can_tx_check_min_slots_free(MAX_CAN_MSGS_PER_USB_BULK_TRANSFER)) {
     can_tx_comms_resume_usb();
-  }
-  if (can_tx_check_min_slots_free(MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER)) {
-    can_tx_comms_resume_spi();
   }
 }
 
