@@ -340,9 +340,12 @@ class TestCanTxStatsRequest(unittest.TestCase):
 
 class Seg30LoadModel:
   """The seg-30 load with the real queues and SPI endpoint: 3320 fr/s forwarded 0 -> 2; bus 2 sends 3350 fr/s, 2850 fr/s
-  for 1.2 s (the slowdown), then 3990 fr/s; the host writes control_write() every 10 ms. pandad's send thread: the
-  oldest message first, retried every 0.2 ms while NACKed. max_age_ms None: as before (no stale drop under 1 s)."""
+  for 1.2 s (the slowdown), then 3990 fr/s; the host sends control_write() every 10 ms. pandad's send thread
+  (Panda::can_send): the oldest message first, each bus's frames as their own write, retried every 0.2 ms while
+  NACKed; a bus write is given up after BUS_NACK_BUDGET (sendcan_age.h) or once its message is max_age old.
+  max_age_ms None: no stale drop (as before, under 1 s)."""
   DT = 1e-4
+  BUS_NACK_BUDGET = 5e-3
 
   def __init__(self, max_age_ms=None):
     self.max_age = None if max_age_ms is None else max_age_ms / 1e3
@@ -350,7 +353,8 @@ class Seg30LoadModel:
     self.bus0_ages = []      # age of each bus-0 frame's message when the panda took it
     self.copy_waits = []     # bus-2 MDPS copy: message time to leaving the bus-2 queue
     self.stale_msgs = 0
-    self.stall = 0.0         # longest time the oldest message waited for an ACK
+    self.given_up = [0, 0, 0]  # bus writes the host gave up on, by bus
+    self.stall = 0.0         # longest run of NACKs
 
   def bus2_rate(self, t):
     return 3350 if t < 0.5 else (2850 if t < 1.7 else 3990)
@@ -360,8 +364,11 @@ class Seg30LoadModel:
     copies = []   # times of host copies in the bus-2 queue, in order
     rx_acc = drain_acc = 0.0
     next_msg = 0.0
-    refused_since = None  # start of the current run of NACKs
+    part = 0           # bus write of the oldest message being sent: index into BUSES
+    part_start = None  # when it was first tried
+    refused_since = None
     pkt = libpanda_py.CANPacket()
+    buses = sorted({bus for _, _, bus in control_write()})
     for step in range(int(seconds / self.DT)):
       t = step * self.DT
       rx_acc += 3320 * self.DT
@@ -378,24 +385,42 @@ class Seg30LoadModel:
       if t >= next_msg:
         pending.append(t)
         next_msg += 0.01
-      if self.max_age is not None:
-        while pending and t - pending[0] > self.max_age:
+      if self.max_age is not None and part == 0 and part_start is None:
+        while pending and t - pending[0] > self.max_age:  # dropped when dequeued
           pending.pop(0)
           self.stale_msgs += 1
       if pending and step % 2 == 0:
-        if spi_write(control_write()):
-          self.bus0_ages += [t - pending[0]] * 3
-          copies.append(pending[0])
-          pending.pop(0)
+        bus = buses[part]
+        part_start = t if part_start is None else part_start
+        if spi_write([f for f in control_write() if f[2] == bus]):
+          if bus == 0:
+            self.bus0_ages += [t - pending[0]] * 3
+          else:
+            copies.append(pending[0])
+          done = True
           if refused_since is not None:
             self.stall = max(self.stall, t - refused_since)
           refused_since = None
         else:
           self.nacks += 1
           refused_since = t if refused_since is None else refused_since
+          done = (t - part_start > self.BUS_NACK_BUDGET) or (self.max_age is not None and t - pending[0] > self.max_age)
+          self.given_up[bus] += 1 if done else 0
+        if done:
+          part, part_start = part + 1, None
+          if part == len(buses):
+            part = 0
+            pending.pop(0)
     if refused_since is not None:
       self.stall = max(self.stall, seconds - refused_since)
     return self
+
+
+class Bus2StuckModel(Seg30LoadModel):
+  """bus 2 stops sending at 0.5 s (the camera stops ACKing): forwarding fills its 229 slots, then the host's own MDPS
+  copies fill the rest of the queue"""
+  def bus2_rate(self, t):
+    return 3350 if t < 0.5 else 0
 
 
 class TestSeg30Load(unittest.TestCase):
@@ -403,26 +428,44 @@ class TestSeg30Load(unittest.TestCase):
     TestCanTxStarvation.setUp(self)
     self.overflow = TX_BUFFER_OVERFLOW.value
 
-  def test_seg30_load(self):
-    m = Seg30LoadModel(max_age_ms=40).run()
+  def report(self, name, m):
     late = sum(a > 0.040 for a in m.bus0_ages)
-    print("\nseg30 model: " + ", ".join([
+    print(f"\n{name}: " + ", ".join([
       f"NACKs {m.nacks}",
       f"longest NACK run {m.stall * 1e3:.1f} ms",
       f"bus-0 frames {len(m.bus0_ages)} (max age {max(m.bus0_ages) * 1e3:.1f} ms, >40 ms: {late})",
       f"stale messages dropped {m.stale_msgs}",
-      f"MDPS copy max wait in the bus-2 queue {max(m.copy_waits) * 1e3:.1f} ms",
+      f"bus writes given up {m.given_up}",
+      f"MDPS copy max wait in the bus-2 queue {max(m.copy_waits) * 1e3:.1f} ms" if m.copy_waits else "no MDPS copy sent",
       f"tx overflow {TX_BUFFER_OVERFLOW.value - self.overflow}",
     ]))
     if hasattr(lpp, "can_tx_stats_take"):
       s = stats()
       host_drop = [a - b for a, b in zip(s.host_drop, self.base.host_drop, strict=True)]
-      print(f"seg30 model: forwarded frames dropped on bus 2 {s.fwd_drop[2] - self.base.fwd_drop[2]}, host frames dropped {host_drop}")
+      print(f"{name}: forwarded frames dropped on bus 2 {s.fwd_drop[2] - self.base.fwd_drop[2]}, host frames dropped {host_drop}")
+    return late
+
+  def test_seg30_load(self):
+    m = Seg30LoadModel(max_age_ms=40).run()
+    late = self.report("seg30 model", m)
     self.assertEqual(0, m.nacks)
     self.assertEqual(0, late)
     self.assertEqual(300, len(m.bus0_ages) // 3)  # every message, on time
     self.assertEqual(0, m.stale_msgs)
+    self.assertEqual([0, 0, 0], m.given_up)
     self.assertEqual(0, TX_BUFFER_OVERFLOW.value - self.overflow)  # no host frame lost
+
+  def test_bus2_stuck(self):
+    # the car's control frames on bus 0 keep going: only the bus-2 writes are refused, and the host gives those up
+    m = Bus2StuckModel(max_age_ms=40).run(seconds=4.0)
+    late = self.report("bus-2 stuck model", m)
+    self.assertEqual(400, len(m.bus0_ages) // 3)
+    self.assertEqual(0, late)
+    self.assertLess(max(m.bus0_ages), 0.010)
+    self.assertEqual(0, m.stale_msgs)
+    self.assertEqual(0, m.given_up[0])
+    self.assertGreater(m.given_up[2], 100)
+    self.assertEqual(0, TX_BUFFER_OVERFLOW.value - self.overflow)  # the panda never ACKed a frame it then lost
 
 
 if __name__ == "__main__":
