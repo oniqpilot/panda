@@ -11,13 +11,12 @@ Forwarding goes through can_forward; on a build from before it existed, through 
 then, so the same tests run against that build and show the stall.
 """
 import ctypes
-import re
 import unittest
-from pathlib import Path
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.structs import CarParams
-from panda import Panda, pack_can_buffer
+from panda import DLC_TO_LEN, Panda, pack_can_buffer
+from panda.python.spi import PandaSpiNackResponse
 from panda.tests.libpanda import libpanda_py
 
 lpp = libpanda_py.libpanda
@@ -25,6 +24,8 @@ TX_QUEUES = (lpp.tx1_q, lpp.tx2_q, lpp.tx3_q)  # by bus number
 SAFETY_TX_BLOCKED = ctypes.c_uint32.in_dll(lpp, "safety_tx_blocked")
 TX_BUFFER_OVERFLOW = ctypes.c_uint32.in_dll(lpp, "tx_buffer_overflow")
 SPI_NACKS = ctypes.c_uint32.in_dll(lpp, "spi_can_tx_nack_count") if hasattr(lpp, "spi_can_tx_nack_count") else None
+TIMER_US = ctypes.c_uint32.in_dll(lpp, "timer")  # board/fake_stm.h: microsecond_timer_get()
+MAX_QUEUE_AGE_US = 10000     # CAN_TX_MAX_QUEUE_AGE_US
 
 SPI_WRITE = 170              # MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER: the gate's "full write"
 CAPACITY = 415               # CAN_TX_BUFFER_SIZE - 1
@@ -85,9 +86,21 @@ def stats():
   return s
 
 
-def control_write():
-  """what pandad sends every 10 ms on the Ioniq 9: control frames on bus 0, the MDPS copy to the camera on bus 2"""
-  return [(0x1A0, FD, 0), (0xCB, FD, 0), (0x12A, FD, 0), (0xEA, FD, 2)]
+def control_write(msg=0):
+  """what pandad sends every 10 ms on the Ioniq 9: control frames on bus 0, the MDPS copy to the camera on bus 2.
+  The first 4 data bytes carry the message number, so a frame leaving a queue tells which message it came from"""
+  dat = msg.to_bytes(4, "little") + FD[4:]
+  return [(0x1A0, dat, 0), (0xCB, dat, 0), (0x12A, dat, 0), (0xEA, dat, 2)]
+
+
+def msg_of(pkt):
+  return int.from_bytes(bytes(pkt.data[:4]), "little")
+
+
+def tx_pop(bus):
+  """the TX interrupt taking the next frame from a queue (can_tx_pop): None if there's none to send"""
+  pkt = libpanda_py.CANPacket()
+  return pkt if lpp.can_tx_pop(bus, ctypes.byref(pkt)) else None
 
 
 class TestCanTxStarvation(unittest.TestCase):
@@ -261,6 +274,25 @@ class TestCanTxStarvation(unittest.TestCase):
       buf = packed(frames)
       self.assertEqual(ok, lpp.can_tx_write_admissible(buf, len(buf)), frames)
 
+  def test_host_frame_that_waited_too_long_is_dropped_when_popped(self):
+    TIMER_US.value = 5_000_000
+    self.assertTrue(spi_write(control_write(1)[:3]))   # queued at t
+    TIMER_US.value += MAX_QUEUE_AGE_US // 2
+    self.assertTrue(spi_write(control_write(2)[:3]))   # queued at t + 5 ms
+    forward(0x100, 0)                                  # forwarded: no age bound
+    TIMER_US.value += MAX_QUEUE_AGE_US // 2 + 1        # the first write is now 10.001 ms old, the second 5.001 ms
+    out = []
+    while (pkt := tx_pop(0)) is not None:
+      out.append((pkt.addr, msg_of(pkt) if pkt.addr != 0x100 else None))
+    self.assertEqual([(0x1A0, 2), (0xCB, 2), (0x12A, 2), (0x100, None)], out)
+    s = stats()
+    self.assertEqual(3, s.age_drop[0] - self.base.age_drop[0])
+    # right at the bound: still sent
+    self.assertTrue(spi_write(control_write(3)[:1]))
+    TIMER_US.value += MAX_QUEUE_AGE_US
+    self.assertEqual(3, msg_of(tx_pop(0)))
+    self.assertEqual(3, stats().age_drop[0] - self.base.age_drop[0])
+
   def test_max_depth_window(self):
     for i in range(50):
       forward(0x100 + i, 1)
@@ -274,129 +306,119 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertEqual(10, s.max_depth[1])  # a new window starts at the depth it was read at
 
 
-MAIN_COMMS = Path(__file__).resolve().parents[2] / "board" / "main_comms.h"
+def write_buses(w):
+  """the buses of the frames in one host write"""
+  pos, buses = 0, set()
+  while pos < len(w):
+    buses.add((w[pos] >> 1) & 7)
+    pos += 6 + DLC_TO_LEN[w[pos] >> 4]
+  return buses
 
 
-class ControlHandle:
-  """a Panda handle whose control reads go through the firmware's own comms_control_handler switch (main_comms.h):
-  the request number picks the case, the case's resp_len = <function>(resp) is called in libpanda. main_comms.h itself
-  needs the board's registers, so it can't be compiled here; its cases are read from the source instead"""
-
-  CASE = re.compile(r"case\s+(0x[0-9a-fA-F]+)U?\s*:(.*?)break;", re.S)
-  CALL = re.compile(r"resp_len\s*=\s*(\w+)\(resp\);")
-
+class SpiCanHandle:
+  """a Panda handle whose CAN writes (endpoint 3) go to the real SPI endpoint handler in libpanda: a NACK raises
+  PandaSpiNackResponse, as python/spi.py does"""
   def __init__(self):
-    self.cases = {}
-    for req, body in self.CASE.findall(MAIN_COMMS.read_text()):
-      call = self.CALL.search(body)
-      if call is not None:
-        self.cases[int(req, 16)] = call.group(1)
+    self.writes = []
 
-  def controlRead(self, request_type, request, value, index, length, timeout=0):
-    assert request_type == Panda.REQUEST_IN
-    func = getattr(lpp, self.cases[request])  # KeyError: no such control request in the firmware
-    resp = ctypes.create_string_buffer(64)  # USBPACKET_MAX_SIZE
-    n = func(resp)
-    assert n == length, f"0xc7 answers {n} bytes, Panda.can_tx_stats reads {length}"
-    return resp.raw[:n]
+  def bulkWrite(self, endpoint, data, timeout=0):
+    assert endpoint == 3
+    data = bytes(data)
+    self.writes.append(data)
+    if not lpp.spi_can_tx_write(data, len(data)):
+      raise PandaSpiNackResponse
+    return len(data)
 
 
-class TestCanTxStatsRequest(unittest.TestCase):
+class TestPythonCanSend(unittest.TestCase):
+  """Panda.can_send_many over SPI: one write per bus, so a full bus refuses only its own frames"""
   def setUp(self):
-    lpp.comms_can_reset()
-    for q in (lpp.rx_q, *TX_QUEUES):
-      drain(q)
+    TestCanTxStarvation.setUp(self)
     self.panda = Panda.__new__(Panda)  # no device: only the handle is used
-    self.panda._handle = ControlHandle()
+    self.panda.can_version = Panda.CAN_PACKET_VERSION
+    self.panda._handle = SpiCanHandle()
 
-  def test_stats_through_control_request(self):
-    lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
-    base = self.panda.can_tx_stats()
-    # different numbers in every field, so a field decoded from the wrong place shows
-    for i in range(3):
-      lpp.can_send(libpanda_py.make_CANPacket(0x100 + i, 0, FD), 0, False)
-    for i in range(40):
-      forward(0x200 + i, 1)
-    pkt = libpanda_py.CANPacket()
-    for _ in range(15):
-      lpp.can_pop(lpp.tx2_q, ctypes.byref(pkt))
-    for i in range(FWD_MAX + 7):
-      forward(0x300 + (i % 0x80), 2)
+  def test_full_bus_refuses_only_its_own_frames(self):
+    # review r2: bus 2 full, bus 0 empty. One mixed write would be NACKed whole until the timeout, bus 0 included
     self.assertTrue(fill(2))
-    for _ in range(5):
-      lpp.can_send(libpanda_py.make_CANPacket(0xEA, 2, FD), 2, False)  # full: dropped
-    for _ in range(4):
-      self.assertFalse(spi_write([(0xEA, FD, 2)]))  # NACKed
+    with self.assertRaises(PandaSpiNackResponse):
+      self.panda.can_send_many([[a, d, b] for a, d, b in control_write()], timeout=10)
+    self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
+    self.assertEqual(CAPACITY, depth(2))
+    self.assertEqual({0}, write_buses(self.panda._handle.writes[0]))
+    self.assertTrue(all(write_buses(w) == {2} for w in self.panda._handle.writes[1:]))
 
-    s = self.panda.can_tx_stats()
-    self.assertEqual([3, 25, CAPACITY], s["depth"])
-    self.assertEqual([3, 40, CAPACITY], s["max_depth"])
-    self.assertEqual([0, 0, 7], [a - b for a, b in zip(s["fwd_drop"], base["fwd_drop"], strict=True)])
-    self.assertEqual([0, 0, 5], [a - b for a, b in zip(s["host_drop"], base["host_drop"], strict=True)])
-    self.assertEqual(4, s["spi_nack"] - base["spi_nack"])
-    # reading starts a new max_depth window
-    self.assertEqual([3, 25, CAPACITY], self.panda.can_tx_stats()["max_depth"])
+  def test_every_bus_goes_in_its_own_write(self):
+    self.panda.can_send_many([[a, d, b] for a, d, b in control_write()])
+    self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
+    self.assertEqual([0xEA], addrs(lpp.tx3_q))
+    self.assertEqual([{0}, {2}], [write_buses(w) for w in self.panda._handle.writes])
 
 
 class Seg30LoadModel:
-  """The seg-30 load with the real queues and SPI endpoint: 3320 fr/s forwarded 0 -> 2; bus 2 sends 3350 fr/s, 2850 fr/s
-  for 1.2 s (the slowdown), then 3990 fr/s; the host sends control_write() every 10 ms. pandad's send thread
-  (Panda::can_send): the oldest message first, each bus's frames as their own write, retried every 0.2 ms while
-  NACKed; a bus write is given up after BUS_NACK_BUDGET (sendcan_age.h) or once its message is max_age old.
-  max_age_ms None: no stale drop (as before, under 1 s)."""
+  """The seg-30 load with the real queues, SPI endpoint and TX dequeue (can_tx_pop, with its queue age bound):
+  3320 fr/s forwarded 0 -> 2; bus 2 sends 3350 fr/s, 2850 fr/s for 1.2 s (the slowdown), then 3990 fr/s; bus 0 sends
+  whatever is queued; the host sends control_write() every 10 ms. pandad's send thread (Panda::can_send): the oldest
+  message first, each bus's frames as their own write, retried every 0.2 ms while NACKed; a bus write is given up after
+  BUS_NACK_BUDGET (sendcan_age.h) or once its message is max_age old. max_age_ms None: no stale drop (under 1 s)."""
   DT = 1e-4
   BUS_NACK_BUDGET = 5e-3
 
   def __init__(self, max_age_ms=None):
     self.max_age = None if max_age_ms is None else max_age_ms / 1e3
     self.nacks = 0
-    self.bus0_ages = []      # age of each bus-0 frame's message when the panda took it
+    self.bus0_ages = []      # age of each bus-0 frame's message when the panda took it (SPI ACK)
+    self.bus0_left = []      # ... and when it left the bus-0 queue for the TX FIFO
     self.copy_waits = []     # bus-2 MDPS copy: message time to leaving the bus-2 queue
     self.stale_msgs = 0
     self.given_up = [0, 0, 0]  # bus writes the host gave up on, by bus
     self.stall = 0.0         # longest run of NACKs
+    self.msg_time = {}
 
   def bus2_rate(self, t):
     return 3350 if t < 0.5 else (2850 if t < 1.7 else 3990)
 
+  def bus0_sends(self, t):
+    return True
+
   def run(self, seconds=3.0):
-    pending = []  # message times, oldest first
-    copies = []   # times of host copies in the bus-2 queue, in order
+    pending = []  # message numbers, oldest first
     rx_acc = drain_acc = 0.0
-    next_msg = 0.0
-    part = 0           # bus write of the oldest message being sent: index into BUSES
+    next_msg, msg_n = 0.0, 0
+    part = 0           # bus write of the oldest message being sent: index into buses
     part_start = None  # when it was first tried
     refused_since = None
-    pkt = libpanda_py.CANPacket()
     buses = sorted({bus for _, _, bus in control_write()})
     for step in range(int(seconds / self.DT)):
       t = step * self.DT
+      TIMER_US.value = 1_000_000 + int(round(t * 1e6))
       rx_acc += 3320 * self.DT
       while rx_acc >= 1.0:
         forward(0x100 + (step % 0x80), 2)
         rx_acc -= 1.0
       drain_acc = min(drain_acc + self.bus2_rate(t) * self.DT, 2.0)
-      while drain_acc >= 1.0 and lpp.can_pop(lpp.tx3_q, ctypes.byref(pkt)):
+      while drain_acc >= 1.0 and (pkt := tx_pop(2)) is not None:
         drain_acc -= 1.0
         if pkt.addr == 0xEA:
-          self.copy_waits.append(t - copies.pop(0))
-      drain(lpp.tx1_q)
+          self.copy_waits.append(t - self.msg_time[msg_of(pkt)])
+      while self.bus0_sends(t) and (pkt := tx_pop(0)) is not None:
+        self.bus0_left.append(t - self.msg_time[msg_of(pkt)])
       lpp.refresh_can_tx_slots_available()  # process_can does after each frame it sends
       if t >= next_msg:
-        pending.append(t)
-        next_msg += 0.01
+        self.msg_time[msg_n] = t
+        pending.append(msg_n)
+        next_msg, msg_n = next_msg + 0.01, msg_n + 1
       if self.max_age is not None and part == 0 and part_start is None:
-        while pending and t - pending[0] > self.max_age:  # dropped when dequeued
+        while pending and t - self.msg_time[pending[0]] > self.max_age:  # dropped when dequeued
           pending.pop(0)
           self.stale_msgs += 1
       if pending and step % 2 == 0:
         bus = buses[part]
+        msg = pending[0]
         part_start = t if part_start is None else part_start
-        if spi_write([f for f in control_write() if f[2] == bus]):
+        if spi_write([f for f in control_write(msg) if f[2] == bus]):
           if bus == 0:
-            self.bus0_ages += [t - pending[0]] * 3
-          else:
-            copies.append(pending[0])
+            self.bus0_ages += [t - self.msg_time[msg]] * 3
           done = True
           if refused_since is not None:
             self.stall = max(self.stall, t - refused_since)
@@ -404,7 +426,8 @@ class Seg30LoadModel:
         else:
           self.nacks += 1
           refused_since = t if refused_since is None else refused_since
-          done = (t - part_start > self.BUS_NACK_BUDGET) or (self.max_age is not None and t - pending[0] > self.max_age)
+          too_old = self.max_age is not None and t - self.msg_time[msg] > self.max_age
+          done = (t - part_start > self.BUS_NACK_BUDGET) or too_old
           self.given_up[bus] += 1 if done else 0
         if done:
           part, part_start = part + 1, None
@@ -423,6 +446,13 @@ class Bus2StuckModel(Seg30LoadModel):
     return 3350 if t < 0.5 else 0
 
 
+class Bus0StalledModel(Seg30LoadModel):
+  """bus 0's TX FIFO is held for 100 ms from 1.0 s (losing arbitration the whole time): the host's frames keep going
+  into the software queue, fresh when they go in, and are old by the time bus 0 sends again"""
+  def bus0_sends(self, t):
+    return not (1.0 <= t < 1.1)
+
+
 class TestSeg30Load(unittest.TestCase):
   def setUp(self):
     TestCanTxStarvation.setUp(self)
@@ -433,16 +463,17 @@ class TestSeg30Load(unittest.TestCase):
     print(f"\n{name}: " + ", ".join([
       f"NACKs {m.nacks}",
       f"longest NACK run {m.stall * 1e3:.1f} ms",
-      f"bus-0 frames {len(m.bus0_ages)} (max age {max(m.bus0_ages) * 1e3:.1f} ms, >40 ms: {late})",
+      f"bus-0 frames ACKed {len(m.bus0_ages)} (max age {max(m.bus0_ages) * 1e3:.1f} ms, >40 ms: {late})",
+      f"bus-0 frames sent {len(m.bus0_left)} (max age when leaving the queue {max(m.bus0_left) * 1e3:.1f} ms)",
       f"stale messages dropped {m.stale_msgs}",
       f"bus writes given up {m.given_up}",
-      f"MDPS copy max wait in the bus-2 queue {max(m.copy_waits) * 1e3:.1f} ms" if m.copy_waits else "no MDPS copy sent",
+      f"MDPS copies sent {len(m.copy_waits)}" + (f" (max wait {max(m.copy_waits) * 1e3:.1f} ms)" if m.copy_waits else ""),
       f"tx overflow {TX_BUFFER_OVERFLOW.value - self.overflow}",
     ]))
-    if hasattr(lpp, "can_tx_stats_take"):
-      s = stats()
-      host_drop = [a - b for a, b in zip(s.host_drop, self.base.host_drop, strict=True)]
-      print(f"{name}: forwarded frames dropped on bus 2 {s.fwd_drop[2] - self.base.fwd_drop[2]}, host frames dropped {host_drop}")
+    s = stats()
+    self.delta = {k: [a - b for a, b in zip(getattr(s, k), getattr(self.base, k), strict=True)] for k in ("fwd_drop", "host_drop", "age_drop")}
+    print(" ".join([f"{name}: forwarded frames dropped {self.delta['fwd_drop']}, host frames dropped for a full queue",
+                    f"{self.delta['host_drop']}, for waiting too long {self.delta['age_drop']}"]))
     return late
 
   def test_seg30_load(self):
@@ -451,21 +482,38 @@ class TestSeg30Load(unittest.TestCase):
     self.assertEqual(0, m.nacks)
     self.assertEqual(0, late)
     self.assertEqual(300, len(m.bus0_ages) // 3)  # every message, on time
+    self.assertEqual(900, len(m.bus0_left))
+    self.assertLess(max(m.bus0_left), 0.001)
     self.assertEqual(0, m.stale_msgs)
     self.assertEqual([0, 0, 0], m.given_up)
-    self.assertEqual(0, TX_BUFFER_OVERFLOW.value - self.overflow)  # no host frame lost
+    self.assertEqual(0, TX_BUFFER_OVERFLOW.value - self.overflow)  # no host frame lost for a full queue
+    # MDPS copies stuck behind the forwarded backlog are dropped, not sent late
+    self.assertLessEqual(max(m.copy_waits), MAX_QUEUE_AGE_US / 1e6 + 0.0005)  # + the message's age at the ACK
+    self.assertEqual(300, len(m.copy_waits) + self.delta["age_drop"][2])
+    self.assertEqual(0, self.delta["age_drop"][0])
 
   def test_bus2_stuck(self):
     # the car's control frames on bus 0 keep going: only the bus-2 writes are refused, and the host gives those up
     m = Bus2StuckModel(max_age_ms=40).run(seconds=4.0)
     late = self.report("bus-2 stuck model", m)
     self.assertEqual(400, len(m.bus0_ages) // 3)
+    self.assertEqual(1200, len(m.bus0_left))
     self.assertEqual(0, late)
-    self.assertLess(max(m.bus0_ages), 0.010)
+    self.assertLess(max(m.bus0_left), 0.001)
     self.assertEqual(0, m.stale_msgs)
     self.assertEqual(0, m.given_up[0])
     self.assertGreater(m.given_up[2], 100)
     self.assertEqual(0, TX_BUFFER_OVERFLOW.value - self.overflow)  # the panda never ACKed a frame it then lost
+
+  def test_bus0_stalled(self):
+    # frames ACKed fresh into the bus-0 queue while bus 0 can't send are dropped once they're 10 ms old, not sent late
+    m = Bus0StalledModel(max_age_ms=40).run()
+    self.report("bus-0 stalled model", m)
+    self.assertEqual(0, m.nacks)
+    self.assertEqual(300, len(m.bus0_ages) // 3)
+    self.assertLessEqual(max(m.bus0_left), MAX_QUEUE_AGE_US / 1e6 + 0.0005)  # + the message's age at the ACK  # the message was ~0 ms old when ACKed
+    self.assertGreater(self.delta["age_drop"][0], 0)
+    self.assertEqual(900, len(m.bus0_left) + self.delta["age_drop"][0])
 
 
 if __name__ == "__main__":

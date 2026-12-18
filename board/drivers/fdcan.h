@@ -144,7 +144,7 @@ void process_can(uint8_t can_number) {
 
     if ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) {
       CANPacket_t to_send;
-      if (can_pop(can_queues[bus_number], &to_send)) {
+      if (can_tx_pop(bus_number, &to_send)) {
         if (can_check_checksum(&to_send)) {
           can_health[can_number].total_tx_cnt += 1U;
 

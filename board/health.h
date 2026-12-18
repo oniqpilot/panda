@@ -70,5 +70,6 @@ typedef struct __attribute__((packed)) {
   uint16_t max_depth[3];  // most frames queued since the last read
   uint32_t fwd_drop[3];   // forwarded frames dropped since boot to keep the host's slots free
   uint32_t host_drop[3];  // host frames dropped since boot because their queue was full
+  uint32_t age_drop[3];   // host frames dropped since boot because they waited in the queue past CAN_TX_MAX_QUEUE_AGE_US
   uint32_t spi_nack;      // CAN TX writes refused (SPI NACK) since boot
 } can_tx_stats_t;

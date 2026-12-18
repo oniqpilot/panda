@@ -867,6 +867,60 @@ static void forwarding_backlog_leaves_host_room(void) {
   report("forwarding_backlog_leaves_host_room");
 }
 
+// A host frame that waited in its TX queue past CAN_TX_MAX_QUEUE_AGE_US is dropped when the TX interrupt reaches it
+// (the bus-0 TX FIFO held through arbitration), not sent late; the frame behind it still goes. Not echoed to the host.
+static int returned(uint32_t addr) {
+  int n = 0;
+  CANPacket_t p;
+  while (can_pop(&can_rx_q, &p)) {
+    n += ((p.returned == 1U) && (p.addr == addr)) ? 1 : 0;
+  }
+  return n;
+}
+
+static void stale_host_frame_dropped_at_dequeue(void) {
+  reset(IONIQ_9);
+  can_tx_stats_t before = {0};
+  can_tx_stats_take(&before);
+  CANPacket_t lfa = {0};
+  lfa.addr = 0x12AU;
+  lfa.data_len_code = 10U;  // 16 bytes, no steer request: allowed while not engaged
+  can_set_checksum(&lfa);
+  CANPacket_t p = lfa;
+  can_send(&p, 0U, false);     // goes into the TX FIFO and stays there: the bus is busy
+  CHECK(count(0U, 0x12AU) == 1);
+  p = lfa;
+  can_send(&p, 0U, false);     // queues behind it
+  CHECK(returned(0x12AU) == 1);  // only the frame in the TX FIFO is echoed so far
+  advance(CAN_TX_MAX_QUEUE_AGE_US + 1U);
+  p = lfa;
+  can_send(&p, 0U, false);     // fresh
+  tx_done(0U);                 // the first one goes out; the queued one is too old, the fresh one takes its place
+  CHECK(completed(0U, 0x12AU) == 1);
+  CHECK(count(0U, 0x12AU) == 2);
+  CHECK(returned(0x12AU) == 1);  // the fresh one; the dropped one is never echoed
+  CHECK(can_queues[0]->w_ptr == can_queues[0]->r_ptr);
+  can_tx_stats_t after = {0};
+  can_tx_stats_take(&after);
+  CHECK((after.age_drop[0] - before.age_drop[0]) == 1U);
+  // a frame right at the bound still goes
+  p = lfa;
+  can_send(&p, 0U, false);
+  advance(CAN_TX_MAX_QUEUE_AGE_US);
+  tx_done(0U);
+  CHECK(count(0U, 0x12AU) == 3);
+  // forwarded frames have no age bound: they keep their order (CAN_TX_HOST_RESERVE limits them instead)
+  other(car_can, 0x100U, 1U);   // into bus 2's TX FIFO
+  other(car_can, 0x100U, 2U);   // queued
+  advance(CAN_TX_MAX_QUEUE_AGE_US * 3U);
+  tx_done(2U);
+  CHECK(count(2U, 0x100U) == 2);
+  can_tx_stats_take(&after);
+  CHECK((after.age_drop[0] - before.age_drop[0]) == 1U);
+  CHECK((after.age_drop[2] - before.age_drop[2]) == 0U);
+  report("stale_host_frame_dropped_at_dequeue");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -893,5 +947,6 @@ int main(void) {
   no_second_copy_after_a_late_one();
   in_time_frame_seen_late_latches();
   forwarding_backlog_leaves_host_room();
+  stale_host_frame_dropped_at_dequeue();
   return (failed == 0) ? 0 : 1;
 }

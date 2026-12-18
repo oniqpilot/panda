@@ -603,11 +603,12 @@ class Panda:
       "can_core_reset_count": a[25],
     }
 
-  CAN_TX_STATS_STRUCT = struct.Struct("<3H3H3I3II")
+  CAN_TX_STATS_STRUCT = struct.Struct("<3H3H3I3I3II")
 
   def can_tx_stats(self):
-    """CAN TX queues by bus number: depth now, most since the last read, forwarded and host frames dropped since boot,
-    SPI CAN TX NACKs since boot (oniq firmware, control request 0xc7). Reading starts a new max_depth window."""
+    """CAN TX queues by bus number: depth now, most since the last read, and since boot: forwarded frames dropped,
+    host frames dropped for a full queue or for waiting too long in it, and SPI CAN TX NACKs (oniq firmware, control
+    request 0xc7). Reading starts a new max_depth window."""
     dat = self._handle.controlRead(Panda.REQUEST_IN, 0xc7, 0, 0, self.CAN_TX_STATS_STRUCT.size)
     a = self.CAN_TX_STATS_STRUCT.unpack(dat)
     return {
@@ -615,7 +616,8 @@ class Panda:
       "max_depth": list(a[3:6]),
       "fwd_drop": list(a[6:9]),
       "host_drop": list(a[9:12]),
-      "spi_nack": a[12],
+      "age_drop": list(a[12:15]),
+      "spi_nack": a[15],
     }
 
   # ******************* control *******************
@@ -750,8 +752,20 @@ class Panda:
 
   @ensure_can_packet_version
   def can_send_many(self, arr, *, fd=False, timeout=CAN_SEND_TIMEOUT_MS):
+    # one write per bus, lowest bus first: over SPI the panda takes a write only if all of its frames fit, so a bus
+    # with a full TX queue refuses only its own frames and the other buses' frames still go. If a bus is still refused
+    # at the deadline, the rest of its frames are given up and PandaSpiNackResponse is raised once every bus was tried
     deadline = time.monotonic() + (timeout * 1e-3 if timeout != 0 else math.inf)
-    snds = pack_can_buffer(arr, chunk=True, fd=fd)
+    refused = None
+    for bus in sorted({msg[2] for msg in arr}):
+      try:
+        self._can_send_chunks(pack_can_buffer([msg for msg in arr if msg[2] == bus], chunk=True, fd=fd), deadline, timeout)
+      except PandaSpiNackResponse as e:
+        refused = e
+    if refused is not None:
+      raise refused
+
+  def _can_send_chunks(self, snds, deadline, timeout):
     for tx in snds:
       while len(tx) > 0:
         try:
