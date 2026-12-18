@@ -108,6 +108,13 @@ int comms_can_read(uint8_t *data, uint32_t max_len) {
 
 void refresh_can_tx_slots_available(void) {}
 
+// no CAN in the bootstub: CAN TX writes stay refused
+bool can_tx_write_admissible(const uint8_t *data, uint32_t len) {
+  UNUSED(data);
+  UNUSED(len);
+  return false;
+}
+
 void comms_endpoint2_write(const uint8_t *data, uint32_t len) {
   led_set(LED_RED, 0);
   for (uint32_t i = 0; i < len/4; i++) {

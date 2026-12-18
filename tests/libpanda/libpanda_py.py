@@ -69,10 +69,36 @@ for name, argtypes, restype in (
   ("can_send", [ctypes.POINTER(CANPacket), ctypes.c_uint8, ctypes.c_bool], None),
   ("safety_rx_hook", [ctypes.POINTER(CANPacket)], ctypes.c_bool),
   ("safety_rx_tx_hook", [ctypes.POINTER(CANPacket), ctypes.POINTER(CANPacket)], ctypes.c_bool),
+  ("spi_can_tx_write", [ctypes.c_char_p, ctypes.c_uint16], ctypes.c_bool),
+  ("refresh_can_tx_slots_available", [], None),
+  ("can_tx_check_min_slots_free", [ctypes.c_uint32], ctypes.c_bool),
 ):
   func = getattr(libpanda, name)
   func.argtypes = argtypes
   func.restype = restype
+
+
+class CanTxStats(ctypes.LittleEndianStructure):
+  _pack_ = 1
+  _fields_ = [
+    ("depth", ctypes.c_uint16 * 3),
+    ("max_depth", ctypes.c_uint16 * 3),
+    ("fwd_drop", ctypes.c_uint32 * 3),
+    ("host_drop", ctypes.c_uint32 * 3),
+    ("spi_nack", ctypes.c_uint32),
+  ]
+
+
+# CAN TX queue admission (board/drivers/can_common.h, board/can_comms.h)
+for name, argtypes, restype in (
+  ("can_forward", [ctypes.POINTER(CANPacket), ctypes.c_uint8], None),
+  ("can_tx_write_admissible", [ctypes.c_char_p, ctypes.c_uint32], ctypes.c_bool),
+  ("can_tx_stats_take", [ctypes.POINTER(CanTxStats)], None),
+):
+  if hasattr(libpanda, name):  # a test can run against a build from before these existed
+    func = getattr(libpanda, name)
+    func.argtypes = argtypes
+    func.restype = restype
 
 
 def make_CANPacket(addr: int, bus: int, dat) -> CANPacket:

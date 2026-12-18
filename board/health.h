@@ -63,3 +63,12 @@ typedef struct __attribute__((packed)) {
   uint32_t irq2_call_rate;
   uint32_t can_core_reset_cnt;
 } can_health_t;
+
+// CAN TX queues, indexed by bus number (control request 0xc7). Reading it starts a new max_depth window.
+typedef struct __attribute__((packed)) {
+  uint16_t depth[3];      // frames queued now
+  uint16_t max_depth[3];  // most frames queued since the last read
+  uint32_t fwd_drop[3];   // forwarded frames dropped since boot to keep the host's slots free
+  uint32_t host_drop[3];  // host frames dropped since boot because their queue was full
+  uint32_t spi_nack;      // CAN TX writes refused (SPI NACK) since boot
+} can_tx_stats_t;

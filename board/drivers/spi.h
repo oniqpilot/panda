@@ -54,6 +54,7 @@ typedef struct {
 #define SPI_ENDPOINT_INFO 0xF0U
 
 uint16_t spi_error_count = 0;
+uint32_t spi_can_tx_nack_count = 0U;
 
 // low level SPI prototypes
 void llspi_init(void);
@@ -82,11 +83,15 @@ static bool spi_handle_endpoint(uint8_t endpoint, const uint8_t *data, uint16_t 
     comms_endpoint2_write(data, data_len);
     ack = true;
   } else if (endpoint == 3U) {
-    // NACK while the CAN TX buffers are full, the host retries
-    if (spi_can_tx_ready) {
+    // NACK while the write doesn't fit, the host retries. spi_can_tx_ready: every TX queue can take a full write.
+    // Otherwise it goes in if one of its buses has room for all of its frames, so a backed-up bus never holds up
+    // another bus's frames (its own are dropped by can_send), while a write to that bus alone is still held back.
+    if (spi_can_tx_ready || can_tx_write_admissible(data, data_len)) {
       spi_can_tx_ready = false;
       comms_can_write(data, data_len);
       ack = true;
+    } else {
+      spi_can_tx_nack_count += 1U;
     }
   } else if (endpoint == SPI_ENDPOINT_INFO) {
     // serial, HW type, bootstub

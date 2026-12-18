@@ -7,7 +7,6 @@ void process_can(uint8_t can_number) { }
 
 typedef struct harness_configuration harness_configuration;
 void can_tx_comms_resume_usb(void) { };
-void can_tx_comms_resume_spi(void) { };
 void fault_safe_state(void) { }
 void mpu_safety_open(void) { }
 void mpu_safety_close(void) { }
@@ -27,3 +26,20 @@ can_ring *tx3_q = &can_tx3_q;
 
 #include "comms_definitions.h"
 #include "can_comms.h"
+
+// the real SPI endpoint handler (board/drivers/spi.h): only endpoint 3, the host's CAN TX writes, is driven here
+static uint8_t fake_uid[12];
+#define UID_BASE (fake_uid)
+void llspi_init(void) { }
+void llspi_queue(const uint8_t *tx, uint16_t tx_len) { (void)tx; (void)tx_len; }
+uint16_t llspi_rx_count(void) { return 0U; }
+int comms_control_handler(ControlPacket_t *req, uint8_t *resp) { (void)req; (void)resp; return 0; }
+void comms_endpoint2_write(const uint8_t *data, uint32_t len) { (void)data; (void)len; }
+#include "drivers/spi.h"
+
+// a host CAN TX write as SPI endpoint 3 handles it: true = ACK (written), false = NACK (the host retries)
+bool spi_can_tx_write(const uint8_t *data, uint16_t len) {
+  uint8_t resp[1];
+  uint16_t resp_len = 0U;
+  return spi_handle_endpoint(3U, data, len, 0U, resp, &resp_len);
+}

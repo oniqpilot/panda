@@ -74,6 +74,15 @@ static void __attribute__((noinline)) stack_guard_hit(void) {
 }
 #endif
 
+static int comms_can_tx_stats(uint8_t *resp) {
+  COMPILE_TIME_ASSERT(sizeof(can_tx_stats_t) <= USBPACKET_MAX_SIZE);
+  can_tx_stats_t stats = {0};
+  can_tx_stats_take(&stats);
+  stats.spi_nack = spi_can_tx_nack_count;
+  (void)memcpy(resp, (uint8_t *)&stats, sizeof(stats));
+  return (int)sizeof(stats);
+}
+
 int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
   unsigned int resp_len = 0;
   uint32_t time;
@@ -138,6 +147,10 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         resp_len = sizeof(can_health[req->param1]);
         (void)memcpy(resp, (uint8_t*)(&can_health[req->param1]), resp_len);
       }
+      break;
+    // **** 0xc7: CAN TX queue stats (oniq): depth, fwd/host drops, SPI NACKs
+    case 0xc7:
+      resp_len = comms_can_tx_stats(resp);
       break;
     // **** 0xc3: fetch MCU UID
     case 0xc3:

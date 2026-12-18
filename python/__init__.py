@@ -603,6 +603,21 @@ class Panda:
       "can_core_reset_count": a[25],
     }
 
+  CAN_TX_STATS_STRUCT = struct.Struct("<3H3H3I3II")
+
+  def can_tx_stats(self):
+    """CAN TX queues by bus number: depth now, most since the last read, forwarded and host frames dropped since boot,
+    SPI CAN TX NACKs since boot (oniq firmware, control request 0xc7). Reading starts a new max_depth window."""
+    dat = self._handle.controlRead(Panda.REQUEST_IN, 0xc7, 0, 0, self.CAN_TX_STATS_STRUCT.size)
+    a = self.CAN_TX_STATS_STRUCT.unpack(dat)
+    return {
+      "depth": list(a[0:3]),
+      "max_depth": list(a[3:6]),
+      "fwd_drop": list(a[6:9]),
+      "host_drop": list(a[9:12]),
+      "spi_nack": a[12],
+    }
+
   # ******************* control *******************
 
   def get_version(self):

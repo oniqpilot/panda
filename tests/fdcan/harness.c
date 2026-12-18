@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 
 #define STM32H7
@@ -25,6 +26,7 @@
 #define LED_BLUE 2U
 #define MICROSECOND_TIMER TIM2
 #define MICROSECOND_TIMER_IRQ TIM2_IRQn
+#define MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER 170U  // as board/config.h: the host's full write
 
 static uint32_t crit_depth;
 static void (*irq_armed)(void);
@@ -114,6 +116,10 @@ void refresh_can_tx_slots_available(void) {
     FDCAN_GlobalTypeDef *F = cans[c];
     if (F->TXBAR != 0U) {
       const canfd_fifo *el = element(c, FDCAN_RX_FIFO_0_EL_CNT * FDCAN_RX_FIFO_0_EL_SIZE);
+      if (tx_n >= LOG_MAX) {
+        printf("FAIL tx_log: more than %d frames written\n", LOG_MAX);
+        exit(3);
+      }
       frame_t *f = &tx_log[tx_n++];
       f->bus = BUS_NUM_FROM_CAN_NUM(c);
       f->addr = (el->header[0] >> 18) & 0x7FFU;
@@ -816,6 +822,52 @@ static void in_time_frame_seen_late_latches(void) {
   report("in_time_frame_seen_late_latches");
 }
 
+// P0 2026-12-18 (seg 30): bus 0 -> 2 forwarding fell behind a slow camera bus, the bus-2 queue filled, and the host's
+// writes were refused on every bus (can_tx_check_min_slots_free) for ~1 s. Here bus 2 never completes a frame.
+static void forwarding_backlog_leaves_host_room(void) {
+  reset(IONIQ_9);
+  can_tx_stats_t before = {0};
+  can_tx_stats_take(&before);
+  const can_ring *q2 = can_queues[2];
+  uint32_t capacity = q2->fifo_size - 1U;
+  for (int i = 0; i < 600; i++) {
+    other(car_can, 0x100U, (uint8_t)i);  // the RX interrupt forwards it to bus 2
+  }
+  CHECK(count(2U, 0x100U) == 1);  // the first one sits in the TX FIFO, the rest queue behind it
+  CHECK(can_slots_empty(q2) == CAN_TX_HOST_RESERVE);
+  CHECK(can_tx_check_min_slots_free(MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER));  // the host's write still goes in
+  can_tx_stats_t after = {0};
+  can_tx_stats_take(&after);
+  CHECK((after.fwd_drop[2] - before.fwd_drop[2]) == (600U - 1U - (capacity - CAN_TX_HOST_RESERVE)));
+  CHECK(after.max_depth[2] == (capacity - CAN_TX_HOST_RESERVE));
+  CHECK((after.fwd_drop[0] - before.fwd_drop[0]) == 0U);
+  // the host's frames: an LFA frame for the car goes out on bus 0, an MDPS copy queues on bus 2
+  CANPacket_t lfa = {0};
+  lfa.addr = 0x12AU;
+  lfa.data_len_code = 10U;  // 16 bytes, no steer request: allowed while not engaged
+  can_set_checksum(&lfa);
+  int blocked = (int)safety_tx_blocked;
+  can_send(&lfa, 0U, false);
+  CHECK((int)safety_tx_blocked == blocked);
+  tx_done(0U);
+  CHECK(completed(0U, 0x12AU) == 1);
+  // camera -> car forwarding is unaffected
+  other(2U, 0x1A0U, 7U);
+  tx_done(0U);
+  CHECK(completed(0U, 0x1A0U) == 1);
+  // bus 2 recovers: the backlog drains and forwarding takes the freed slots again (drains only a capped backlog,
+  // so tx_log holds it)
+  if (fail_why == NULL) {
+    for (uint32_t i = 0U; i < capacity; i++) {
+      tx_done(2U);
+    }
+    CHECK(can_slots_empty(q2) == capacity);
+    other(car_can, 0x101U, 1U);
+    CHECK(count(2U, 0x101U) == 1);
+  }
+  report("forwarding_backlog_leaves_host_room");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -841,5 +893,6 @@ int main(void) {
   late_frame_done_before_the_deadline_runs();
   no_second_copy_after_a_late_one();
   in_time_frame_seen_late_latches();
+  forwarding_backlog_leaves_host_room();
   return (failed == 0) ? 0 : 1;
 }

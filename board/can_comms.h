@@ -129,6 +129,44 @@ void comms_can_write(const uint8_t *data, uint32_t len) {
   refresh_can_tx_slots_available();
 }
 
+// Whether a host write may go in while some TX queue can't take a full write: true if one of the buses it has frames
+// for has room for all of them. Frames for the other buses are dropped by can_send if their queue is full, so one
+// backed-up bus never holds up another bus's frames, while a write to a full bus alone is refused (the host retries).
+// Walks the write as comms_can_write does, counting the frames it completes: a frame split across writes counts in
+// the write that completes it.
+bool can_tx_write_admissible(const uint8_t *data, uint32_t len) {
+  uint32_t frames[PANDA_CAN_CNT] = {0U, 0U, 0U};
+  uint32_t pos = 0U;
+
+  if (can_write_buffer.ptr != 0U) {
+    if (can_write_buffer.tail_size <= len) {
+      uint8_t bus = (can_write_buffer.data[0] >> 1U) & 0x7U;
+      if (bus < PANDA_CAN_CNT) {
+        frames[bus] += 1U;
+      }
+    }
+    pos = MIN(can_write_buffer.tail_size, len);
+  }
+  while (pos < len) {
+    uint32_t pckt_len = CANPACKET_HEAD_SIZE + dlc_to_len[(data[pos] >> 4U)];
+    if ((pos + pckt_len) <= len) {
+      uint8_t bus = (data[pos] >> 1U) & 0x7U;
+      if (bus < PANDA_CAN_CNT) {
+        frames[bus] += 1U;
+      }
+    }
+    pos += pckt_len;
+  }
+
+  bool admissible = false;
+  for (uint8_t bus = 0U; bus < PANDA_CAN_CNT; bus++) {
+    if ((frames[bus] > 0U) && (can_slots_empty(can_queues[bus]) >= frames[bus])) {
+      admissible = true;
+    }
+  }
+  return admissible;
+}
+
 void comms_can_reset(void) {
   can_write_buffer.ptr = 0U;
   can_write_buffer.tail_size = 0U;

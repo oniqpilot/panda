@@ -33,6 +33,7 @@ SCENARIOS = (
   "late_frame_done_before_the_deadline_runs",
   "no_second_copy_after_a_late_one",
   "in_time_frame_seen_late_latches",
+  "forwarding_backlog_leaves_host_room",
 )
 
 

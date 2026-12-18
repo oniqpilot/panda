@@ -71,6 +71,9 @@ bool can_tx_check_min_slots_free(uint32_t min);
 void can_set_checksum(CANPacket_t *packet);
 bool can_check_checksum(CANPacket_t *packet);
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook);
+void can_forward(const CANPacket_t *to_send, uint8_t bus_number);
+void can_tx_stats_take(can_tx_stats_t *stats);
+bool can_tx_write_admissible(const uint8_t *data, uint32_t len);
 bool is_speed_valid(uint32_t speed, const uint32_t *all_speeds, uint8_t len);
 
 // ******************** clock_source ********************
@@ -230,6 +233,7 @@ extern uint8_t spi_buf_rx[SPI_BUF_SIZE];
 extern uint8_t spi_buf_tx[SPI_BUF_SIZE];
 
 extern uint16_t spi_error_count;
+extern uint32_t spi_can_tx_nack_count;
 
 void can_tx_comms_resume_spi(void);
 void spi_init(void);

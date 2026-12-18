@@ -9,6 +9,11 @@ uint32_t safety_rx_invalid = 0;
 uint32_t tx_buffer_overflow = 0;
 uint32_t rx_buffer_overflow = 0;
 
+// Per TX queue (indexed by bus number) since boot, read with control request 0xc7 (can_tx_stats_t)
+static uint32_t can_tx_fwd_drop[PANDA_CAN_CNT];   // forwarded frames dropped to keep the host reserve free
+static uint32_t can_tx_host_drop[PANDA_CAN_CNT];  // host frames dropped because their queue was full
+static uint16_t can_tx_max_depth[PANDA_CAN_CNT];  // most frames queued since the last 0xc7 read
+
 can_health_t can_health[PANDA_CAN_CNT] = {{0}, {0}, {0}};
 
 bool can_silent = true;
@@ -135,6 +140,52 @@ void can_set_orientation(bool flipped) {
   bus_config[2].can_num_lookup = flipped ? 0U : 2U;
 }
 
+// A host write is refused (SPI NACK, USB NAK) until every TX queue can take a full write. Forwarded frames must never be
+// what closes that gate: a backed-up bus (bus 2 forwarding behind a slow camera bus) would then stop host TX on every
+// bus, the car's control frames included. So forwarding never fills the last CAN_TX_HOST_RESERVE slots of a queue: past
+// that depth a forwarded frame is dropped and counted (can_tx_fwd_drop), and the host keeps a full SPI write plus one
+// control cycle of its own frames.
+#define CAN_TX_HOST_RESERVE (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER + 16U)
+
+static void can_tx_note_depth(uint8_t bus_number, uint32_t slots_empty) {
+  uint32_t depth = can_queues[bus_number]->fifo_size - 1U - slots_empty;
+  if (depth > can_tx_max_depth[bus_number]) {
+    can_tx_max_depth[bus_number] = (uint16_t)depth;
+  }
+}
+
+// Forward a received frame to bus_number (already checksummed). Called from the RX interrupt.
+void can_forward(const CANPacket_t *to_send, uint8_t bus_number) {
+  if (bus_number < PANDA_CAN_CNT) {
+    can_ring *q = can_queues[bus_number];
+    bool queued = false;
+    ENTER_CRITICAL();  // the host (USB/SPI) also pushes: check and push as one
+    uint32_t empty = can_slots_empty(q);
+    if (empty > CAN_TX_HOST_RESERVE) {
+      queued = can_push(q, to_send);
+      can_tx_note_depth(bus_number, empty - 1U);
+    } else {
+      can_tx_fwd_drop[bus_number] += 1U;
+    }
+    EXIT_CRITICAL();
+    if (queued) {
+      process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
+    }
+  }
+}
+
+void can_tx_stats_take(can_tx_stats_t *stats) {
+  ENTER_CRITICAL();
+  for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
+    stats->depth[i] = (uint16_t)(can_queues[i]->fifo_size - 1U - can_slots_empty(can_queues[i]));
+    stats->max_depth[i] = can_tx_max_depth[i];
+    stats->fwd_drop[i] = can_tx_fwd_drop[i];
+    stats->host_drop[i] = can_tx_host_drop[i];
+    can_tx_max_depth[i] = stats->depth[i];
+  }
+  EXIT_CRITICAL();
+}
+
 bool can_tx_check_min_slots_free(uint32_t min) {
   return
     (can_slots_empty(&can_tx1_q) >= min) &&
@@ -160,29 +211,40 @@ bool can_check_checksum(CANPacket_t *packet) {
 }
 
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
-  bool tx_allowed = skip_tx_hook;
-  bool held = false;
-  if (!tx_allowed) {
-    mpu_safety_open();
-    tx_allowed = safety_tx_hook(to_push) != 0;
-    held = tx_allowed && safety_tx_held(to_push);
-    mpu_safety_close();
-  }
-  if (tx_allowed) {
-    // a held frame stays with the safety mode, which sends it itself (safety_rx_tx_hook)
-    if (!held && (bus_number < PANDA_CAN_CNT)) {
-      // add CAN packet to send queue
-      tx_buffer_overflow += can_push(can_queues[bus_number], to_push) ? 0U : 1U;
-      process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
-    }
+  // a host frame for a full queue is dropped before the safety hook sees it, so safety state never runs ahead of the
+  // wire. Forwarding leaves the host CAN_TX_HOST_RESERVE slots, so a slot found free here is still free at the push.
+  bool host_queue_full = !skip_tx_hook && (bus_number < PANDA_CAN_CNT) && (can_slots_empty(can_queues[bus_number]) == 0U);
+  if (host_queue_full) {
+    can_tx_host_drop[bus_number] += 1U;
+    tx_buffer_overflow += 1U;
   } else {
-    safety_tx_blocked += 1U;
-    to_push->returned = 0U;
-    to_push->rejected = 1U;
+    bool tx_allowed = skip_tx_hook;
+    bool held = false;
+    if (!tx_allowed) {
+      mpu_safety_open();
+      tx_allowed = safety_tx_hook(to_push) != 0;
+      held = tx_allowed && safety_tx_held(to_push);
+      mpu_safety_close();
+    }
+    if (tx_allowed) {
+      // a held frame stays with the safety mode, which sends it itself (safety_rx_tx_hook)
+      if (!held && (bus_number < PANDA_CAN_CNT)) {
+        // add CAN packet to send queue
+        ENTER_CRITICAL();
+        tx_buffer_overflow += can_push(can_queues[bus_number], to_push) ? 0U : 1U;
+        can_tx_note_depth(bus_number, can_slots_empty(can_queues[bus_number]));
+        EXIT_CRITICAL();
+        process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
+      }
+    } else {
+      safety_tx_blocked += 1U;
+      to_push->returned = 0U;
+      to_push->rejected = 1U;
 
-    // data changed
-    can_set_checksum(to_push);
-    rx_buffer_overflow += can_push(&can_rx_q, to_push) ? 0U : 1U;
+      // data changed
+      can_set_checksum(to_push);
+      rx_buffer_overflow += can_push(&can_rx_q, to_push) ? 0U : 1U;
+    }
   }
 }
 
