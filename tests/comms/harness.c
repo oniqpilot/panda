@@ -117,6 +117,8 @@ static void can_tx_stats_request(void) {
   for (int i = 0; i < 300; i++) {
     can_forward(&pkt, 2U);   // bus 2: 229 queued (the host reserve stays free), 71 dropped
   }
+  can_tx_note_wait_nack(1U);  // two bus-1 writes refused behind a held head
+  can_tx_note_wait_nack(1U);
   spi_can_tx_nack_count = 7U;
   uint8_t resp[USBPACKET_MAX_SIZE] = {0};
   int len = control_read(0xc7U, resp);
@@ -126,7 +128,7 @@ static void can_tx_stats_request(void) {
   CHECK((s.depth[0] == 0U) && (s.depth[1] == 40U) && (s.depth[2] == 229U));
   CHECK((s.max_depth[1] == 40U) && (s.max_depth[2] == 229U));
   CHECK((s.fwd_drop[0] == 0U) && (s.fwd_drop[1] == 0U) && (s.fwd_drop[2] == 71U));
-  CHECK((s.host_drop[2] == 0U) && (s.age_drop[2] == 0U));
+  CHECK((s.host_drop[2] == 0U) && (s.wait_nack[0] == 0U) && (s.wait_nack[1] == 2U) && (s.wait_nack[2] == 0U));
   CHECK(s.spi_nack == 7U);
   printf("RESP 0xc7 %d ", len);
   for (int i = 0; i < len; i++) {

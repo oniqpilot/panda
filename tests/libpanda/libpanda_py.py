@@ -85,7 +85,7 @@ class CanTxStats(ctypes.LittleEndianStructure):
     ("max_depth", ctypes.c_uint16 * 3),
     ("fwd_drop", ctypes.c_uint32 * 3),
     ("host_drop", ctypes.c_uint32 * 3),
-    ("age_drop", ctypes.c_uint32 * 3),
+    ("wait_nack", ctypes.c_uint32 * 3),
     ("spi_nack", ctypes.c_uint32),
   ]
 
@@ -96,7 +96,8 @@ for name, argtypes, restype in (
   ("can_tx_write_admissible", [ctypes.c_char_p, ctypes.c_uint32], ctypes.c_bool),
   ("can_tx_stats_take", [ctypes.POINTER(CanTxStats)], None),
   ("comms_can_tx_stats", [ctypes.c_char_p], ctypes.c_int),
-  ("can_tx_pop", [ctypes.c_uint8, ctypes.POINTER(CANPacket)], ctypes.c_bool),
+  ("can_tx_head_waited_too_long", [ctypes.c_uint8], ctypes.c_bool),
+  ("safety_fwd_hook", [ctypes.c_int, ctypes.c_int], ctypes.c_int),
 ):
   if hasattr(libpanda, name):  # a test can run against a build from before these existed
     func = getattr(libpanda, name)

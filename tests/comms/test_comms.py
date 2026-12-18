@@ -53,7 +53,7 @@ class TestMainComms(unittest.TestCase):
       "max_depth": [0, 40, 229],
       "fwd_drop": [0, 0, 71],
       "host_drop": [0, 0, 0],
-      "age_drop": [0, 0, 0],
+      "wait_nack": [0, 2, 0],
       "spi_nack": 7,
     }, p.can_tx_stats())
 

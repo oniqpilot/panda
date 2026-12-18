@@ -607,8 +607,8 @@ class Panda:
 
   def can_tx_stats(self):
     """CAN TX queues by bus number: depth now, most since the last read, and since boot: forwarded frames dropped,
-    host frames dropped for a full queue or for waiting too long in it, and SPI CAN TX NACKs (oniq firmware, control
-    request 0xc7). Reading starts a new max_depth window."""
+    host frames dropped for a full queue, SPI CAN TX writes refused because the queue's head waited too long (by bus),
+    and all SPI CAN TX NACKs (oniq firmware, control request 0xc7). Reading starts a new max_depth window."""
     dat = self._handle.controlRead(Panda.REQUEST_IN, 0xc7, 0, 0, self.CAN_TX_STATS_STRUCT.size)
     a = self.CAN_TX_STATS_STRUCT.unpack(dat)
     return {
@@ -616,7 +616,7 @@ class Panda:
       "max_depth": list(a[3:6]),
       "fwd_drop": list(a[6:9]),
       "host_drop": list(a[9:12]),
-      "age_drop": list(a[12:15]),
+      "wait_nack": list(a[12:15]),
       "spi_nack": a[15],
     }
 

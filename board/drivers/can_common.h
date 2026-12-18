@@ -13,7 +13,7 @@ uint32_t rx_buffer_overflow = 0;
 static uint32_t can_tx_fwd_drop[PANDA_CAN_CNT];   // forwarded frames dropped to keep the host reserve free
 static uint32_t can_tx_host_drop[PANDA_CAN_CNT];  // host frames dropped because their queue was full
 static uint16_t can_tx_max_depth[PANDA_CAN_CNT];  // most frames queued since the last 0xc7 read
-static uint32_t can_tx_age_drop[PANDA_CAN_CNT];   // host frames dropped because they waited too long in the queue
+static uint32_t can_tx_wait_nack[PANDA_CAN_CNT];  // SPI writes refused because the queue's head frame waited too long
 
 can_health_t can_health[PANDA_CAN_CNT] = {{0}, {0}, {0}};
 
@@ -150,52 +150,46 @@ void can_set_orientation(bool flipped) {
 // control cycle of its own frames.
 #define CAN_TX_HOST_RESERVE (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER + 16U)
 
-// A host frame leaves its TX queue no later than this after it went in, or it is dropped (can_tx_pop). The host gives
-// a write up 40 ms after card made the message (pandad sendcan_age.h), so a frame reaches the TX FIFO at most 50 ms
-// after card made it. Normally a host frame waits well under 1 ms: bus 0 has no forwarded backlog, and pandad's sendcan
-// to TX echo, RX batching included, is at most 18 ms in clean driving. 10 ms is a 100 Hz control cycle: by then the
-// next message has a newer copy of the frame, and the panda's MDPS copy window (40 ms) would refuse a copy that old.
-// Only host frames are bounded: forwarded frames keep their order and are limited by CAN_TX_HOST_RESERVE instead.
-#define CAN_TX_MAX_QUEUE_AGE_US 10000U
+// Over SPI a host write is also refused (NACK) while a queue it has frames for has a head frame that has waited more
+// than this: that queue is backed up (forwarding behind a slow bus, or the bus stalled), so a frame queued now would
+// leave late. The host gives a write up 5 ms into a refusal, or 40 ms after card made the message (pandad
+// sendcan_age.h), so control frames are refused rather than queued behind a backlog. The check is at admission, before
+// safety_tx_hook, and nothing is ever dropped after it: a frame the safety hook accepted always goes out, however late,
+// so the safety mode's view of what reached the bus stays true (an accepted Hyundai MDPS or cluster copy keeps the real
+// frame from its receiver). A frame queued just before its bus stalls can still leave late; at most ~10 ms of frames
+// sit behind a stalled head before refusals start, like the frames already in the TX FIFO.
+// 10 ms: a 100 Hz control cycle. Normally the head waits well under 1 ms (bus 0 has no forwarded backlog).
+#define CAN_TX_MAX_HEAD_WAIT_US 10000U
 
-// when each queued frame went in, by queue slot, and whether it came from the host
+// when each queued frame went in, by queue slot
 static uint32_t can_tx_queued_us[PANDA_CAN_CNT][CAN_TX_BUFFER_SIZE];
-static bool can_tx_queued_host[PANDA_CAN_CNT][CAN_TX_BUFFER_SIZE];
 
-// push to a TX queue and note the slot's time and origin, as one step. Call with interrupts disabled
-static bool can_tx_push(uint8_t bus_number, const CANPacket_t *to_push, bool from_host) {
+// push to a TX queue and note when, as one step. Call with interrupts disabled
+static bool can_tx_push(uint8_t bus_number, const CANPacket_t *to_push) {
   can_ring *q = can_queues[bus_number];
   uint32_t slot = q->w_ptr;
   bool pushed = can_push(q, to_push);
   if (pushed) {
     can_tx_queued_us[bus_number][slot] = microsecond_timer_get();
-    can_tx_queued_host[bus_number][slot] = from_host;
   }
   return pushed;
 }
 
-// The next frame to send from a TX queue (the TX interrupt). A host frame that waited past CAN_TX_MAX_QUEUE_AGE_US is
-// dropped and counted instead, and the one after it is tried; a dropped frame is never echoed to the host
-bool can_tx_pop(uint8_t bus_number, CANPacket_t *to_send) {
-  bool found = false;
-  bool more = true;
+// true if the frame at the head of bus_number's TX queue has waited more than CAN_TX_MAX_HEAD_WAIT_US (SPI admission)
+bool can_tx_head_waited_too_long(uint8_t bus_number) {
+  bool waited = false;
   ENTER_CRITICAL();
-  uint32_t now = microsecond_timer_get();
-  while (more) {
-    can_ring *q = can_queues[bus_number];
-    uint32_t slot = q->r_ptr;
-    more = can_pop(q, to_send);
-    if (more) {
-      if (can_tx_queued_host[bus_number][slot] && ((now - can_tx_queued_us[bus_number][slot]) > CAN_TX_MAX_QUEUE_AGE_US)) {
-        can_tx_age_drop[bus_number] += 1U;
-      } else {
-        found = true;
-        more = false;
-      }
-    }
+  const can_ring *q = can_queues[bus_number];
+  if (q->r_ptr != q->w_ptr) {
+    waited = (microsecond_timer_get() - can_tx_queued_us[bus_number][q->r_ptr]) > CAN_TX_MAX_HEAD_WAIT_US;
   }
   EXIT_CRITICAL();
-  return found;
+  return waited;
+}
+
+// an SPI write refused for bus_number because its head frame waited too long
+void can_tx_note_wait_nack(uint8_t bus_number) {
+  can_tx_wait_nack[bus_number] += 1U;
 }
 
 static void can_tx_note_depth(uint8_t bus_number, uint32_t slots_empty) {
@@ -213,7 +207,7 @@ void can_forward(const CANPacket_t *to_send, uint8_t bus_number) {
     ENTER_CRITICAL();  // the host (USB/SPI) also pushes: check and push as one
     uint32_t empty = can_slots_empty(q);
     if (empty > CAN_TX_HOST_RESERVE) {
-      queued = can_tx_push(bus_number, to_send, false);
+      queued = can_tx_push(bus_number, to_send);
       can_tx_note_depth(bus_number, empty - 1U);
     } else {
       can_tx_fwd_drop[bus_number] += 1U;
@@ -232,7 +226,7 @@ void can_tx_stats_take(can_tx_stats_t *stats) {
     stats->max_depth[i] = can_tx_max_depth[i];
     stats->fwd_drop[i] = can_tx_fwd_drop[i];
     stats->host_drop[i] = can_tx_host_drop[i];
-    stats->age_drop[i] = can_tx_age_drop[i];
+    stats->wait_nack[i] = can_tx_wait_nack[i];
     can_tx_max_depth[i] = stats->depth[i];
   }
   EXIT_CRITICAL();
@@ -283,7 +277,7 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
       if (!held && (bus_number < PANDA_CAN_CNT)) {
         // add CAN packet to send queue
         ENTER_CRITICAL();
-        tx_buffer_overflow += can_tx_push(bus_number, to_push, !skip_tx_hook) ? 0U : 1U;
+        tx_buffer_overflow += can_tx_push(bus_number, to_push) ? 0U : 1U;
         can_tx_note_depth(bus_number, can_slots_empty(can_queues[bus_number]));
         EXIT_CRITICAL();
         process_can(CAN_NUM_FROM_BUS_NUM(bus_number));

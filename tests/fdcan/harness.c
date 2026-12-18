@@ -867,8 +867,9 @@ static void forwarding_backlog_leaves_host_room(void) {
   report("forwarding_backlog_leaves_host_room");
 }
 
-// A host frame that waited in its TX queue past CAN_TX_MAX_QUEUE_AGE_US is dropped when the TX interrupt reaches it
-// (the bus-0 TX FIFO held through arbitration), not sent late; the frame behind it still goes. Not echoed to the host.
+// A frame the safety hook accepted always goes out, however long its queue was held (the bus-0 TX FIFO held through
+// arbitration): nothing is dropped after safety_tx_hook, and each is echoed to the host once sent. The held queue's head
+// is what SPI admission refuses on (can_tx_head_waited_too_long), and only while it is held.
 static int returned(uint32_t addr) {
   int n = 0;
   CANPacket_t p;
@@ -878,10 +879,8 @@ static int returned(uint32_t addr) {
   return n;
 }
 
-static void stale_host_frame_dropped_at_dequeue(void) {
+static void accepted_host_frame_sent_however_late(void) {
   reset(IONIQ_9);
-  can_tx_stats_t before = {0};
-  can_tx_stats_take(&before);
   CANPacket_t lfa = {0};
   lfa.addr = 0x12AU;
   lfa.data_len_code = 10U;  // 16 bytes, no steer request: allowed while not engaged
@@ -889,36 +888,34 @@ static void stale_host_frame_dropped_at_dequeue(void) {
   CANPacket_t p = lfa;
   can_send(&p, 0U, false);     // goes into the TX FIFO and stays there: the bus is busy
   CHECK(count(0U, 0x12AU) == 1);
+  CHECK(!can_tx_head_waited_too_long(0U));  // empty queue
   p = lfa;
   can_send(&p, 0U, false);     // queues behind it
-  CHECK(returned(0x12AU) == 1);  // only the frame in the TX FIFO is echoed so far
-  advance(CAN_TX_MAX_QUEUE_AGE_US + 1U);
-  p = lfa;
-  can_send(&p, 0U, false);     // fresh
-  tx_done(0U);                 // the first one goes out; the queued one is too old, the fresh one takes its place
-  CHECK(completed(0U, 0x12AU) == 1);
-  CHECK(count(0U, 0x12AU) == 2);
-  CHECK(returned(0x12AU) == 1);  // the fresh one; the dropped one is never echoed
-  CHECK(can_queues[0]->w_ptr == can_queues[0]->r_ptr);
-  can_tx_stats_t after = {0};
-  can_tx_stats_take(&after);
-  CHECK((after.age_drop[0] - before.age_drop[0]) == 1U);
-  // a frame right at the bound still goes
   p = lfa;
   can_send(&p, 0U, false);
-  advance(CAN_TX_MAX_QUEUE_AGE_US);
+  CHECK(returned(0x12AU) == 1);  // only the frame in the TX FIFO is echoed so far
+  advance(CAN_TX_MAX_HEAD_WAIT_US);
+  CHECK(!can_tx_head_waited_too_long(0U));  // right at the bound
+  advance(1U);
+  CHECK(can_tx_head_waited_too_long(0U));   // the head has waited too long: SPI admission refuses bus-0 writes now
+  CHECK(!can_tx_head_waited_too_long(2U));
+  advance(CAN_TX_MAX_HEAD_WAIT_US * 10U);   // held for 110 ms in all
   tx_done(0U);
-  CHECK(count(0U, 0x12AU) == 3);
-  // forwarded frames have no age bound: they keep their order (CAN_TX_HOST_RESERVE limits them instead)
+  tx_done(0U);
+  CHECK(completed(0U, 0x12AU) == 2);
+  CHECK(count(0U, 0x12AU) == 3);  // both queued frames went out, late
+  CHECK(returned(0x12AU) == 2);
+  CHECK(can_queues[0]->w_ptr == can_queues[0]->r_ptr);
+  CHECK(!can_tx_head_waited_too_long(0U));  // drained: admission opens again
+  // forwarded frames are timed the same way (a write queued behind them would wait as long)
   other(car_can, 0x100U, 1U);   // into bus 2's TX FIFO
   other(car_can, 0x100U, 2U);   // queued
-  advance(CAN_TX_MAX_QUEUE_AGE_US * 3U);
+  advance(CAN_TX_MAX_HEAD_WAIT_US + 1U);
+  CHECK(can_tx_head_waited_too_long(2U));
   tx_done(2U);
   CHECK(count(2U, 0x100U) == 2);
-  can_tx_stats_take(&after);
-  CHECK((after.age_drop[0] - before.age_drop[0]) == 1U);
-  CHECK((after.age_drop[2] - before.age_drop[2]) == 0U);
-  report("stale_host_frame_dropped_at_dequeue");
+  CHECK(!can_tx_head_waited_too_long(2U));
+  report("accepted_host_frame_sent_however_late");
 }
 
 int main(void) {
@@ -947,6 +944,6 @@ int main(void) {
   no_second_copy_after_a_late_one();
   in_time_frame_seen_late_latches();
   forwarding_backlog_leaves_host_room();
-  stale_host_frame_dropped_at_dequeue();
+  accepted_host_frame_sent_however_late();
   return (failed == 0) ? 0 : 1;
 }

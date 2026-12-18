@@ -57,7 +57,8 @@ extern can_ring *can_queues[PANDA_CAN_CNT];
 
 // ********************* interrupt safe queue *********************
 bool can_pop(can_ring *q, CANPacket_t *elem);
-bool can_tx_pop(uint8_t bus_number, CANPacket_t *to_send);
+bool can_tx_head_waited_too_long(uint8_t bus_number);
+void can_tx_note_wait_nack(uint8_t bus_number);
 bool can_push(can_ring *q, const CANPacket_t *elem);
 uint32_t can_slots_empty(const can_ring *q);
 extern bus_config_t bus_config[PANDA_CAN_CNT];

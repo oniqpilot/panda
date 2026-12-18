@@ -130,7 +130,9 @@ void comms_can_write(const uint8_t *data, uint32_t len) {
 }
 
 // Whether a host write may go in: true if every bus it completes frames for has room for all of them, so an ACKed
-// write never loses a frame to a full queue, and a refused one is retried whole by the host. Only the buses the write
+// write never loses a frame to a full queue, and a refused one is retried whole by the host; and if none of those
+// buses' queues has a head frame that waited past CAN_TX_MAX_HEAD_WAIT_US (can_common.h), so a frame isn't queued
+// behind a backlog (refused before safety_tx_hook, counted in wait_nack). Only the buses the write
 // has frames for count, so one backed-up bus never holds up writes for the others. A write that completes no frame
 // (the start of a frame split across writes) always goes in: it only fills can_write_buffer, and the host can't send
 // the rest until it's ACKed. Walks the write as comms_can_write does: a split frame counts in the write that
@@ -161,8 +163,15 @@ bool can_tx_write_admissible(const uint8_t *data, uint32_t len) {
 
   bool admissible = true;
   for (uint8_t bus = 0U; bus < PANDA_CAN_CNT; bus++) {
-    if (can_slots_empty(can_queues[bus]) < frames[bus]) {
-      admissible = false;
+    if (frames[bus] > 0U) {
+      if (can_tx_head_waited_too_long(bus)) {
+        can_tx_note_wait_nack(bus);
+        admissible = false;
+      } else if (can_slots_empty(can_queues[bus]) < frames[bus]) {
+        admissible = false;
+      } else {
+        // room, and the queue moves
+      }
     }
   }
   return admissible;
