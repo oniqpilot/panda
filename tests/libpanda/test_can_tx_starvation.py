@@ -428,6 +428,18 @@ class TestPythonCanSend(unittest.TestCase):
     self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
     self.assertEqual([0xEA], addrs(lpp.tx3_q))
 
+  def test_partly_taken_chunk_is_finished_before_the_next_bus(self):
+    # the rest of a chunk the handle took only part of goes next, before another bus's write
+    handle = self.panda._handle = HalfWriteHandle()
+    self.panda.can_send_many([[a, d, b] for a, d, b in control_write()])
+    self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
+    self.assertEqual([0xEA], addrs(lpp.tx3_q))
+    first = handle.given[0]
+    self.assertEqual({0}, write_buses(first))
+    self.assertEqual(first[len(first) // 2:], handle.given[1])  # the rest of bus 0's chunk
+    self.assertEqual({2}, write_buses(handle.given[2]))
+    self.assertEqual(3, len(handle.given))
+
   def test_refused_bus_never_holds_up_another_with_no_deadline(self):
     # review panda-r3 B1: with timeout 0 a refused bus is retried until it takes its frames; the other buses must not
     # wait for that. Bus 0 full and drained by its TX interrupt only after 3 refusals
@@ -437,6 +449,20 @@ class TestPythonCanSend(unittest.TestCase):
     self.assertEqual([0xEA], addrs(lpp.tx3_q))
     self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
     self.assertEqual([(0, False), (2, True), (0, False), (0, False), (0, True)], handle.results)
+
+
+class HalfWriteHandle(SpiCanHandle):
+  """SpiCanHandle that takes only the first half of its first write (a short USB bulk write). given: what it was asked"""
+  def __init__(self):
+    super().__init__()
+    self.given = []
+
+  def bulkWrite(self, endpoint, data, timeout=0):
+    data = bytes(data)
+    self.given.append(data)
+    if len(self.given) == 1:
+      return super().bulkWrite(endpoint, data[:len(data) // 2], timeout)
+    return super().bulkWrite(endpoint, data, timeout)
 
 
 class DrainingHandle(SpiCanHandle):
@@ -569,6 +595,67 @@ class TestAcceptedCopiesReachTheBus(unittest.TestCase):
       blocked = SAFETY_TX_BLOCKED.value
       self.assertEqual(([0xCB], 0), self.late(0, [self.lfa_alt(steering=True, angle=angle)]))
       self.assertEqual(blocked, SAFETY_TX_BLOCKED.value)
+
+  def test_bus0_stall_with_the_real_control_set(self):
+    # openpilot longitudinal, steering engaged: of the control set queued before a bus-0 stall, the accel command
+    # (0x1A0) and LFA (0x12A) changed no safety state and are dropped when taken late; the steering command goes
+    lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9 | int(HyundaiSafetyFlags.LONG))
+    for _ in range(10):
+      self.feed()
+    for angle in (0.1, 0.2):
+      self.feed()
+      lpp.test_set_controls_allowed(True)
+      _, scc, _ = self.packer.make_can_msg("SCC_CONTROL", 0, {"aReqValue": 0.0, "aReqRaw": 0.0})
+      _, lfa, _ = self.packer.make_can_msg("LFA", 0, {})
+      blocked = SAFETY_TX_BLOCKED.value
+      frames = [(0x1A0, bytes(scc), 0), self.lfa_alt(steering=True, angle=angle), (0x12A, bytes(lfa), 0)]
+      self.assertEqual(([0xCB], 2), self.late(0, frames))
+      self.assertEqual(blocked, SAFETY_TX_BLOCKED.value)
+
+  def pop_all(self, bus, step_us=0):
+    """every frame the TX interrupt takes now, step_us apart"""
+    left = []
+    while (pkt := tx_pop(bus)) is not None:
+      left.append(pkt.addr)
+      TIMER_US.value += step_us
+    return left
+
+  def test_stall_and_lateness_bounds(self):
+    lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
+    # a stall's backlog: the frame queued 1 ms after the stalled head is exactly at the bound when taken, and goes
+    self.assertTrue(spi_write([(0x100, bytes(8), 0)]))
+    TIMER_US.value += 1000
+    self.assertTrue(spi_write([(0x101, bytes(8), 0)]))
+    TIMER_US.value += MAX_HEAD_WAIT_US
+    self.assertEqual([0x101], self.pop_all(0))
+    # no stall: the second frame went in with the first, but waited at the head exactly the bound after the first left
+    self.assertTrue(spi_write([(0x102, bytes(8), 0), (0x103, bytes(8), 0)]))
+    TIMER_US.value += 1
+    self.assertEqual(0x102, tx_pop(0).addr)
+    TIMER_US.value += MAX_HEAD_WAIT_US
+    self.assertEqual([0x103], self.pop_all(0))
+
+  def test_clear_ends_a_stall_backlog(self):
+    # a stall whose backlog starts with the panda's own frame (never dropped), so the backlog outlives the first take;
+    # the queue cleared (0xf1, safety mode change) ends it: a deep queue after that is sent whole
+    lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
+    lpp.can_send(libpanda_py.make_CANPacket(0x7FF, 0, bytes(8)), 0, True)
+    self.assertTrue(spi_write([(0x100, bytes(8), 0)] * 60))
+    TIMER_US.value += 2 * MAX_HEAD_WAIT_US
+    self.assertEqual(0x7FF, tx_pop(0).addr)
+    lpp.can_tx_clear(0)
+    self.assertTrue(spi_write([(0x200 + i, bytes(8), 0) for i in range(100)]))
+    self.assertEqual([0x200 + i for i in range(100)], self.pop_all(0, 250))
+
+  def test_deep_queue_on_a_sending_bus_is_sent_whole(self):
+    # review: lateness is counted from a stall, not from the queue's depth. A stall first (its backlog dropped), then
+    # 100 frames in one write on a bus that keeps sending, one frame per 250 us: the last waits 25 ms, all go
+    lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
+    self.assertEqual(([], 1), self.late(0, [(0x100, bytes(8), 0)]))
+    before = stats().age_drop[0]
+    self.assertTrue(spi_write([(0x200 + i, bytes(8), 0) for i in range(100)]))
+    self.assertEqual([0x200 + i for i in range(100)], self.pop_all(0, 250))
+    self.assertEqual(before, stats().age_drop[0])
 
   def test_late_copies_are_sent(self):
     lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9 | int(HyundaiSafetyFlags.LONG))

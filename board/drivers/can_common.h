@@ -129,9 +129,12 @@ void can_clear(can_ring *q) {
 }
 
 // empty both TX lanes of a bus
+static bool can_tx_after_stall[PANDA_CAN_CNT];
+
 void can_tx_clear(uint8_t bus_number) {
   can_clear(can_fwd_queues[bus_number]);
   can_clear(can_queues[bus_number]);
+  can_tx_after_stall[bus_number] = false;
 }
 
 // true if neither TX lane of bus_number holds a frame
@@ -212,24 +215,43 @@ static bool can_tx_push(uint8_t bus_number, const CANPacket_t *to_push, bool dro
 }
 
 // The next frame for bus_number's TX FIFO (process_can): the host lane first, then the forwarding lane.
-// A host frame taken more than CAN_TX_MAX_HEAD_WAIT_US after it went in (it sat behind a stalled bus; admission stops
-// new frames only once the head has waited that long, so the ones admitted at the start of a stall would otherwise go
-// out after it, late) is dropped and counted in can_tx_age_drop if, and only if, safety_tx_hook accepting it changed
-// no safety state (can_send: can_tx_droppable). Dropping such a frame leaves the safety mode exactly where refusing it at
+// A stall is a host-lane head that waited more than CAN_TX_MAX_HEAD_WAIT_US at the head (since it went in or since the
+// last frame left, whichever is later): the bus sent nothing meanwhile. Admission stops new frames only once the head
+// has waited that long, so the frames admitted at the start of a stall would otherwise go out after it, late. A frame
+// of that backlog (in the host lane when the stall ended) taken more than CAN_TX_MAX_HEAD_WAIT_US after it went in is
+// dropped and counted in can_tx_age_drop if, and only if, safety_tx_hook accepting it changed no safety state (can_send:
+// can_tx_droppable). A deep queue on a bus that keeps sending is no stall: its frames all go, in order. Dropping such a frame leaves the safety mode exactly where refusing it at
 // admission would have: its view of what reached the bus stays true. A frame whose acceptance changed state always goes,
 // however late: a Hyundai MDPS or cluster copy (it keeps the OEM frame from its receiver), a steering command (it moved
 // the rate-limit baseline the next command is checked against: dropped, the actuator would see a step larger than the
 // limit), a button whose state the mode tracks. The panda's own frames (no safety hook) are never dropped either.
 bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
+  // per bus: when a frame last left for the TX FIFO, and (can_tx_after_stall) the host-lane slot where the backlog a
+  // stall left behind ends
+  static uint32_t last_pop_us[PANDA_CAN_CNT];
+  static uint32_t backlog_end[PANDA_CAN_CNT];
   can_ring *q = can_queues[bus_number];
   bool found = false;
   bool more = true;
   while (!found && more) {
     ENTER_CRITICAL();
     uint32_t slot = q->r_ptr;
-    bool late = (slot != q->w_ptr) && can_tx_droppable[bus_number][slot] &&
-                ((microsecond_timer_get() - can_tx_queued_us[bus_number][slot]) > CAN_TX_MAX_HEAD_WAIT_US);
+    bool late = false;
+    if (slot != q->w_ptr) {
+      uint32_t now = microsecond_timer_get();
+      uint32_t age = now - can_tx_queued_us[bus_number][slot];
+      uint32_t since_pop = now - last_pop_us[bus_number];
+      uint32_t at_head = (age < since_pop) ? age : since_pop;
+      if (at_head > CAN_TX_MAX_HEAD_WAIT_US) {
+        can_tx_after_stall[bus_number] = true;
+        backlog_end[bus_number] = q->w_ptr;
+      }
+      late = can_tx_after_stall[bus_number] && can_tx_droppable[bus_number][slot] && (age > CAN_TX_MAX_HEAD_WAIT_US);
+    }
     more = can_pop(q, to_send);
+    if (more && (q->r_ptr == backlog_end[bus_number])) {
+      can_tx_after_stall[bus_number] = false;
+    }
     if (more && late) {
       can_tx_age_drop[bus_number] += 1U;
     } else {
@@ -239,6 +261,11 @@ bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
   }
   if (!found) {
     found = can_pop(can_fwd_queues[bus_number], to_send);
+  }
+  if (found) {
+    ENTER_CRITICAL();
+    last_pop_us[bus_number] = microsecond_timer_get();
+    EXIT_CRITICAL();
   }
   return found;
 }

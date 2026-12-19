@@ -777,7 +777,14 @@ class Panda:
       for bus in list(pending):
         chunks = pending[bus]
         try:
-          bs = self._handle.bulkWrite(3, chunks[0], timeout=timeout)
+          # a chunk is finished before the next bus's turn, so no other bus's frames go in between its parts
+          while True:
+            bs = self._handle.bulkWrite(3, chunks[0], timeout=timeout)
+            all_refused = False
+            chunks[0] = chunks[0][bs:]
+            if len(chunks[0]) == 0:
+              chunks.pop(0)
+              break
         except PandaSpiNackResponse as e:
           # the panda's TX lane for this bus is full or held. try it again next round if there's time for it,
           # so a timeout of one retry period or less means a single attempt
@@ -785,10 +792,6 @@ class Panda:
             refused = e
             del pending[bus]
           continue
-        all_refused = False
-        chunks[0] = chunks[0][bs:]
-        if len(chunks[0]) == 0:
-          chunks.pop(0)
         if not chunks:
           del pending[bus]
       if pending and all_refused:
