@@ -12,6 +12,7 @@ then, so the same tests run against that build and show the stall.
 """
 import ctypes
 import unittest
+from unittest import mock
 
 from opendbc.can import CANPacker
 from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
@@ -28,6 +29,7 @@ SAFETY_TX_BLOCKED = ctypes.c_uint32.in_dll(lpp, "safety_tx_blocked")
 TX_BUFFER_OVERFLOW = ctypes.c_uint32.in_dll(lpp, "tx_buffer_overflow")
 SPI_NACKS = ctypes.c_uint32.in_dll(lpp, "spi_can_tx_nack_count") if hasattr(lpp, "spi_can_tx_nack_count") else None
 TIMER_US = ctypes.c_uint32.in_dll(lpp, "timer")  # board/fake_stm.h: microsecond_timer_get()
+MAX_CAN_MSGS_PER_USB_BULK_TRANSFER = 51  # config.h
 MAX_HEAD_WAIT_US = 10000     # CAN_TX_MAX_HEAD_WAIT_US
 
 SPI_WRITE = 170              # MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER: the gate's "full write"
@@ -428,6 +430,30 @@ class TestPythonCanSend(unittest.TestCase):
     self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
     self.assertEqual([0xEA], addrs(lpp.tx3_q))
 
+  def test_buses_take_turns_by_chunk(self):
+    # review panda-r4 B4: 20 eight-byte frames per bus are two chunks each; bus 2's first chunk goes before bus 0's second
+    frames = [(0x100 + i, bytes(8), bus) for bus in (0, 2) for i in range(20)]
+    self.panda.can_send_many(frames)
+    order = [next(iter(write_buses(w))) for w in self.panda._handle.writes if write_buses(w)]
+    self.assertEqual([0, 2, 0, 2], order)
+    self.assertEqual(20, len(addrs(lpp.tx1_q)))
+    self.assertEqual(20, len(addrs(lpp.tx3_q)))
+
+  def test_no_empty_write(self):
+    # review panda-r4 note: 19 eight-byte frames fill a chunk exactly; the packer's empty chunk after it isn't written
+    self.panda.can_send_many([(0x100 + i, bytes(8), 0) for i in range(19)])
+    self.assertEqual([266], [len(w) for w in self.panda._handle.writes])
+
+  def test_refused_bus_never_retried_past_the_deadline(self):
+    # review panda-r4 B1: timeout 5 ms; bus 0 refuses until 6 ms, the bus-1 and bus-2 writes take 3 ms each. Bus 0's
+    # retry would start at 6 ms, past the deadline: it is given up, and the refusal raised once the others are sent
+    clock = [100.0]
+    handle = self.panda._handle = TimedHandle(clock, refuse_until={0: 100.006}, takes={1: 0.003, 2: 0.003})
+    with mock.patch("time.monotonic", lambda: clock[0]), mock.patch("time.sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+      with self.assertRaises(PandaSpiNackResponse):
+        self.panda.can_send_many([(0x100, bytes(8), 0), (0x101, bytes(8), 1), (0x102, bytes(8), 2)], timeout=5)
+    self.assertEqual([(0, False, 100.0), (1, True, 100.0), (2, True, 100.003)], handle.results)
+
   def test_partly_taken_chunk_is_finished_before_the_next_bus(self):
     # the rest of a chunk the handle took only part of goes next, before another bus's write
     handle = self.panda._handle = HalfWriteHandle()
@@ -449,6 +475,23 @@ class TestPythonCanSend(unittest.TestCase):
     self.assertEqual([0xEA], addrs(lpp.tx3_q))
     self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
     self.assertEqual([(0, False), (2, True), (0, False), (0, False), (0, True)], handle.results)
+
+
+class TimedHandle:
+  """a handle on a fake clock: bus b refuses until refuse_until[b], a write for bus b takes takes[b] seconds.
+  results: (bus, taken, at)"""
+  def __init__(self, clock, refuse_until, takes):
+    self.clock, self.refuse_until, self.takes, self.results = clock, refuse_until, takes, []
+
+  def bulkWrite(self, endpoint, data, timeout=0):
+    bus, = write_buses(bytes(data))
+    at = self.clock[0]
+    if at < self.refuse_until.get(bus, 0):
+      self.results.append((bus, False, round(at, 6)))
+      raise PandaSpiNackResponse
+    self.clock[0] += self.takes.get(bus, 0)
+    self.results.append((bus, True, round(at, 6)))
+    return len(data)
 
 
 class HalfWriteHandle(SpiCanHandle):
@@ -646,6 +689,17 @@ class TestAcceptedCopiesReachTheBus(unittest.TestCase):
     lpp.can_tx_clear(0)
     self.assertTrue(spi_write([(0x200 + i, bytes(8), 0) for i in range(100)]))
     self.assertEqual([0x200 + i for i in range(100)], self.pop_all(0, 250))
+
+  def test_late_drop_that_empties_the_lane_resumes_usb(self):
+    # review panda-r4 B1: 140 frames leave fewer free slots than a USB bulk write needs, so USB endpoint 3 NAKs; a stall
+    # drops them all and nothing is sent, so the drop itself must let USB write again
+    lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
+    self.assertTrue(spi_write([(0x100, bytes(8), 0)] * 140))
+    self.assertFalse(lpp.can_tx_check_min_slots_free(MAX_CAN_MSGS_PER_USB_BULK_TRANSFER))
+    TIMER_US.value += 2 * MAX_HEAD_WAIT_US
+    resumed = lpp.test_resume_usb_count()
+    self.assertIsNone(tx_pop(0))
+    self.assertEqual(resumed + 1, lpp.test_resume_usb_count())
 
   def test_deep_queue_on_a_sending_bus_is_sent_whole(self):
     # review: lateness is counted from a stall, not from the queue's depth. A stall first (its backlog dropped), then

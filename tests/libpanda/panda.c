@@ -6,7 +6,10 @@ void process_can(uint8_t can_number) { }
 //int safety_tx_hook(CANPacket_t *to_send) { return 1; }
 
 typedef struct harness_configuration harness_configuration;
-void can_tx_comms_resume_usb(void) { };
+// counted: USB endpoint 3 is let take writes again (can_comms.h refresh_can_tx_slots_available, once there is room)
+static int resume_usb_n = 0;
+void can_tx_comms_resume_usb(void) { resume_usb_n++; }
+int test_resume_usb_count(void) { return resume_usb_n; }
 void fault_safe_state(void) { }
 void mpu_safety_open(void) { }
 void mpu_safety_close(void) { }

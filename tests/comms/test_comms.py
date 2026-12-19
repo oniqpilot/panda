@@ -6,6 +6,7 @@ the reply length and the Python decoding are checked together. Linux runs it nat
 """
 import platform
 import shutil
+import struct
 import subprocess
 import unittest
 from pathlib import Path
@@ -59,12 +60,17 @@ class TestMainComms(unittest.TestCase):
       "age_drop": [0, 3, 0],
     }
     self.assertEqual(full, p.can_tx_stats())
-    # an older firmware's shorter reply (its fields first, at the same offsets): only the fields it has
+    # the released firmware's 40-byte reply is this one's first 40 bytes: only the fields it has
     first = {k: full[k] for k in ("depth", "max_depth", "fwd_drop", "host_drop", "spi_nack")}
     p._handle = ReplayHandle({0xc7: self.replies[0xc7][:40]})
     self.assertEqual(first, p.can_tx_stats())
-    p._handle = ReplayHandle({0xc7: self.replies[0xc7][:52]})
-    self.assertEqual({**first, "wait_nack": [0, 2, 0]}, p.can_tx_stats())
+    # review panda-r4 / PM ruling: the unreleased 52-byte layout (wait_nack before spi_nack, a5d59a1e) is never decoded,
+    # nor is any other length
+    unreleased = struct.pack("<3H3H3I3I3II", *[0] * 12, 1, 2, 3, 7)
+    for reply in (unreleased, self.replies[0xc7][:52], self.replies[0xc7][:63], b""):
+      p._handle = ReplayHandle({0xc7: reply})
+      with self.assertRaises(ValueError):
+        p.can_tx_stats()
 
 
 if __name__ == "__main__":

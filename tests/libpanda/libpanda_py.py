@@ -101,6 +101,7 @@ for name, argtypes, restype in (
   ("can_tx_head_waited_too_long", [ctypes.c_uint8], ctypes.c_bool),
   ("can_tx_next", [ctypes.c_uint8, ctypes.POINTER(CANPacket)], ctypes.c_bool),
   ("test_set_controls_allowed", [ctypes.c_bool], None),
+  ("test_resume_usb_count", [], ctypes.c_int),
   ("can_tx_lanes_empty", [ctypes.c_uint8], ctypes.c_bool),
   ("can_tx_clear", [ctypes.c_uint8], None),
   ("safety_fwd_hook", [ctypes.c_int, ctypes.c_int], ctypes.c_int),

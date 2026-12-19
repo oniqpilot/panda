@@ -109,8 +109,11 @@ static canfd_fifo *element(uint8_t can_number, uint32_t offset) {
   return (canfd_fifo *)(FDCAN_START_ADDRESS + (can_number * FDCAN_OFFSET) + offset);
 }
 
-// process_can calls this right after it writes a frame to the TX FIFO: log the frame, the element is now pending
+// process_can calls this right after it writes a frame to the TX FIFO: log the frame, the element is now pending.
+// Every call is counted: it is what lets USB endpoint 3 take writes again once slots are free
+static int refresh_n;
 void refresh_can_tx_slots_available(void) {
+  refresh_n++;
   for (uint8_t c = 0U; c < PANDA_CAN_CNT; c++) {
     FDCAN_GlobalTypeDef *F = cans[c];
     if (F->TXBAR != 0U) {
@@ -911,7 +914,9 @@ static void stateless_host_frame_dropped_when_late(void) {
   advance(CAN_TX_MAX_HEAD_WAIT_US * 10U);   // held for 110 ms in all
   can_tx_stats_t before;
   can_tx_stats_take(&before);
+  const int refreshed = refresh_n;
   tx_done(0U);
+  CHECK(refresh_n == refreshed + 1);  // the queue emptied by drops, nothing sent: slots freed, USB endpoint 3 resumed
   tx_done(0U);
   can_tx_stats_t after;
   can_tx_stats_take(&after);

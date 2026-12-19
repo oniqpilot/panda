@@ -233,6 +233,7 @@ bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
   can_ring *q = can_queues[bus_number];
   bool found = false;
   bool more = true;
+  bool dropped = false;
   while (!found && more) {
     ENTER_CRITICAL();
     uint32_t slot = q->r_ptr;
@@ -254,6 +255,7 @@ bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
     }
     if (more && late) {
       can_tx_age_drop[bus_number] += 1U;
+      dropped = true;
     } else {
       found = more;
     }
@@ -266,6 +268,11 @@ bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
     ENTER_CRITICAL();
     last_pop_us[bus_number] = microsecond_timer_get();
     EXIT_CRITICAL();
+  }
+  if (dropped) {
+    // the dropped frames freed slots: USB endpoint 3 may be NAKing for room, and if nothing was found process_can
+    // won't refresh it, nor will a TX completion on a bus left quiet
+    refresh_can_tx_slots_available();
   }
   return found;
 }
