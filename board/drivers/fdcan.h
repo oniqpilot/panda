@@ -144,7 +144,7 @@ void process_can(uint8_t can_number) {
 
     if ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) {
       CANPacket_t to_send;
-      if (can_pop(can_queues[bus_number], &to_send)) {
+      if (can_tx_next(bus_number, &to_send)) {  // host lane first
         if (can_check_checksum(&to_send)) {
           can_health[can_number].total_tx_cnt += 1U;
 
@@ -237,10 +237,10 @@ static void can_behind_arm(uint8_t can_number, uint32_t ts) {
 static void can_send_behind(uint8_t can_number, CANPacket_t *to_send, uint32_t addr) {
   const FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
   uint8_t bus_number = BUS_NUM_FROM_CAN_NUM(can_number);
-  const can_ring *q = can_queues[bus_number];
 
   ENTER_CRITICAL();
-  if (((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) == 1U) && (q->w_ptr == q->r_ptr) && ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U)) {
+  bool lanes_empty = can_tx_lanes_empty(bus_number);
+  if (((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) == 1U) && lanes_empty && ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U)) {
     // the element is free and only a TXBAR write makes it pending again, so the outcome of its last frame is final now:
     // read it before deciding (the copy before this one may have completed late since can_behind_cancel looked)
     can_behind_outcome(can_number);

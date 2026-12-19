@@ -54,8 +54,9 @@ class CANRing(ctypes.Structure):
 
 libpanda = ctypes.CDLL(libpanda_fn)
 
-for name in ("rx_q", "tx1_q", "tx2_q", "tx3_q"):
-  setattr(libpanda, name, ctypes.POINTER(CANRing).in_dll(libpanda, name))
+for name in ("rx_q", "tx1_q", "tx2_q", "tx3_q", "fwd1_q", "fwd2_q", "fwd3_q"):
+  if hasattr(libpanda, name):  # the forwarding lanes exist from round 4 on
+    setattr(libpanda, name, ctypes.POINTER(CANRing).in_dll(libpanda, name))
 
 for name, argtypes, restype in (
   ("set_safety_hooks", [ctypes.c_uint16, ctypes.c_uint16], ctypes.c_int),
@@ -97,6 +98,9 @@ for name, argtypes, restype in (
   ("can_tx_stats_take", [ctypes.POINTER(CanTxStats)], None),
   ("comms_can_tx_stats", [ctypes.c_char_p], ctypes.c_int),
   ("can_tx_head_waited_too_long", [ctypes.c_uint8], ctypes.c_bool),
+  ("can_tx_next", [ctypes.c_uint8, ctypes.POINTER(CANPacket)], ctypes.c_bool),
+  ("can_tx_lanes_empty", [ctypes.c_uint8], ctypes.c_bool),
+  ("can_tx_clear", [ctypes.c_uint8], None),
   ("safety_fwd_hook", [ctypes.c_int, ctypes.c_int], ctypes.c_int),
 ):
   if hasattr(libpanda, name):  # a test can run against a build from before these existed

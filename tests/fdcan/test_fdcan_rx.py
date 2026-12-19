@@ -34,7 +34,7 @@ SCENARIOS = (
   "no_second_copy_after_a_late_one",
   "in_time_frame_seen_late_latches",
   "forwarding_backlog_leaves_host_room",
-  "accepted_host_frame_sent_however_late", "accepted_mdps_copy_sent_however_late",
+  "accepted_host_frame_sent_however_late", "accepted_mdps_copy_sent_however_late", "host_copy_ahead_of_forwarding_backlog",
 )
 
 

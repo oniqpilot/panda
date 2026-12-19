@@ -10,9 +10,9 @@ uint32_t tx_buffer_overflow = 0;
 uint32_t rx_buffer_overflow = 0;
 
 // Per TX queue (indexed by bus number) since boot, read with control request 0xc7 (can_tx_stats_t)
-static uint32_t can_tx_fwd_drop[PANDA_CAN_CNT];   // forwarded frames dropped to keep the host reserve free
+static uint32_t can_tx_fwd_drop[PANDA_CAN_CNT];   // forwarded frames dropped because the forwarding lane was full
 static uint32_t can_tx_host_drop[PANDA_CAN_CNT];  // host frames dropped because their queue was full
-static uint16_t can_tx_max_depth[PANDA_CAN_CNT];  // most frames queued since the last 0xc7 read
+static uint16_t can_tx_max_depth[PANDA_CAN_CNT];  // most frames queued (both lanes) since the last 0xc7 read
 static uint32_t can_tx_wait_nack[PANDA_CAN_CNT];  // SPI writes refused because the queue's head frame waited too long
 
 can_health_t can_health[PANDA_CAN_CNT] = {{0}, {0}, {0}};
@@ -27,23 +27,41 @@ bool can_loopback = false;
   can_ring can_##x = { .w_ptr = 0, .r_ptr = 0, .fifo_size = (size), .elems = (CANPacket_t *)&(elems_##x) };
 
 #define CAN_RX_BUFFER_SIZE 4096U
-#define CAN_TX_BUFFER_SIZE 416U
+
+// Each bus has two TX lanes, sent host lane first (can_tx_next): the host's frames (and the panda's own held frame) and
+// frames forwarded from another bus. A host frame therefore never waits behind forwarded frames, only behind the one
+// frame in the FDCAN TX FIFO (FDCAN_TX_FIFO_EL_CNT is 1) and the host frames before it: a slow bus that backs up with
+// forwarding (seg 30: bus 0 -> 2 behind a slow camera bus) no longer delays openpilot's MDPS copy to the camera.
+// The two lanes split the 416 slots the single queue had. The host lane holds a full SPI write plus one control cycle
+// (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER + 16); forwarding is capped at the 229 frames it could queue before, past which a
+// forwarded frame is dropped and counted (can_tx_fwd_drop). Forwarding can never leave the host without room.
+#define CAN_TX_HOST_SIZE (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER + 16U + 1U)  // 187: 186 usable
+#define CAN_TX_FWD_SIZE 230U                                               // 229 usable
 
 #ifdef STM32H7
 // ITCM RAM and DTCM RAM are the fastest for Cortex-M7 core access
 __attribute__((section(".axisram"))) can_buffer(rx_q, CAN_RX_BUFFER_SIZE)
-__attribute__((section(".itcmram"))) can_buffer(tx1_q, CAN_TX_BUFFER_SIZE)
-__attribute__((section(".itcmram"))) can_buffer(tx2_q, CAN_TX_BUFFER_SIZE)
+__attribute__((section(".itcmram"))) can_buffer(tx1_q, CAN_TX_HOST_SIZE)
+__attribute__((section(".itcmram"))) can_buffer(tx2_q, CAN_TX_HOST_SIZE)
+__attribute__((section(".itcmram"))) can_buffer(fwd1_q, CAN_TX_FWD_SIZE)
+__attribute__((section(".itcmram"))) can_buffer(fwd2_q, CAN_TX_FWD_SIZE)
 #else  // kept for PC
 can_buffer(rx_q, CAN_RX_BUFFER_SIZE)
-can_buffer(tx1_q, CAN_TX_BUFFER_SIZE)
-can_buffer(tx2_q, CAN_TX_BUFFER_SIZE)
+can_buffer(tx1_q, CAN_TX_HOST_SIZE)
+can_buffer(tx2_q, CAN_TX_HOST_SIZE)
+can_buffer(fwd1_q, CAN_TX_FWD_SIZE)
+can_buffer(fwd2_q, CAN_TX_FWD_SIZE)
 #endif
-can_buffer(tx3_q, CAN_TX_BUFFER_SIZE)
+can_buffer(tx3_q, CAN_TX_HOST_SIZE)
+can_buffer(fwd3_q, CAN_TX_FWD_SIZE)
 
+// the host lanes, by bus number (what host writes are admitted into)
 // FIXME:
 // cppcheck-suppress misra-c2012-9.3
 can_ring *can_queues[PANDA_CAN_CNT] = {&can_tx1_q, &can_tx2_q, &can_tx3_q};
+// the forwarding lanes, by bus number
+// cppcheck-suppress misra-c2012-9.3
+static can_ring *can_fwd_queues[PANDA_CAN_CNT] = {&can_fwd1_q, &can_fwd2_q, &can_fwd3_q};
 
 // ********************* interrupt safe queue *********************
 bool can_pop(can_ring *q, CANPacket_t *elem) {
@@ -109,6 +127,34 @@ void can_clear(can_ring *q) {
   refresh_can_tx_slots_available();
 }
 
+// empty both TX lanes of a bus
+void can_tx_clear(uint8_t bus_number) {
+  can_clear(can_fwd_queues[bus_number]);
+  can_clear(can_queues[bus_number]);
+}
+
+// the next frame for bus_number's TX FIFO: the host lane first, then the forwarding lane (process_can)
+bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
+  bool found = can_pop(can_queues[bus_number], to_send);
+  if (!found) {
+    found = can_pop(can_fwd_queues[bus_number], to_send);
+  }
+  return found;
+}
+
+// true if neither TX lane of bus_number holds a frame
+bool can_tx_lanes_empty(uint8_t bus_number) {
+  const can_ring *h = can_queues[bus_number];
+  const can_ring *f = can_fwd_queues[bus_number];
+  return (h->w_ptr == h->r_ptr) && (f->w_ptr == f->r_ptr);
+}
+
+// frames in both TX lanes of bus_number
+static uint32_t can_tx_depth(uint8_t bus_number) {
+  return (can_queues[bus_number]->fifo_size - 1U - can_slots_empty(can_queues[bus_number])) +
+         (can_fwd_queues[bus_number]->fifo_size - 1U - can_slots_empty(can_fwd_queues[bus_number]));
+}
+
 // assign CAN numbering
 // bus num: CAN Bus numbers in panda, sent to/from USB
 //    Min: 0; Max: 127; Bit 7 marks message as receipt (bus 129 is receipt for but 1)
@@ -129,7 +175,7 @@ bus_config_t bus_config[PANDA_CAN_CNT] = {
 void can_init_all(void) {
   for (uint8_t i=0U; i < PANDA_CAN_CNT; i++) {
     bus_config[i].canfd_enabled = false;
-    can_clear(can_queues[i]);
+    can_tx_clear(i);
     (void)can_init(i);
   }
 }
@@ -141,30 +187,26 @@ void can_set_orientation(bool flipped) {
   bus_config[2].can_num_lookup = flipped ? 0U : 2U;
 }
 
-// A host write is refused until there's room for it: over SPI (NACK) until each bus it has frames for can take them all,
-// over USB (NAK) until every TX queue can take a full write. Forwarded frames must never be what leaves no room: a
-// backed-up bus (bus 2 forwarding behind a slow camera bus) would then stop host TX, the car's control frames on the
-// other buses included, since each write carries frames for several. So forwarding never fills the last
-// CAN_TX_HOST_RESERVE slots of a queue: past
-// that depth a forwarded frame is dropped and counted (can_tx_fwd_drop), and the host keeps a full SPI write plus one
-// control cycle of its own frames.
-#define CAN_TX_HOST_RESERVE (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER + 16U)
+// A host write is refused until there's room for it in the host lane: over SPI (NACK) until each bus it has frames
+// for can take them all, over USB (NAK) until every host lane can take a full write. Forwarded frames have their own
+// lane, so they never leave the host without room.
 
 // Over SPI a host write is also refused (NACK) while a queue it has frames for has a head frame that has waited more
-// than this: that queue is backed up (forwarding behind a slow bus, or the bus stalled), so a frame queued now would
+// than this: that host lane is backed up (the bus stalled, or the host's own frames pile up), so a frame queued now would
 // leave late. The host gives a write up 5 ms into a refusal, or 40 ms after card made the message (pandad
 // sendcan_age.h), so control frames are refused rather than queued behind a backlog. The check is at admission, before
 // safety_tx_hook, and nothing is ever dropped after it: a frame the safety hook accepted always goes out, however late,
 // so the safety mode's view of what reached the bus stays true (an accepted Hyundai MDPS or cluster copy keeps the real
 // frame from its receiver). A frame queued just before its bus stalls can still leave late; at most ~10 ms of frames
 // sit behind a stalled head before refusals start, like the frames already in the TX FIFO.
-// 10 ms: a 100 Hz control cycle. Normally the head waits well under 1 ms (bus 0 has no forwarded backlog).
+// Forwarded frames don't count: the host lane goes first, so they never hold it up.
+// 10 ms: a 100 Hz control cycle. Normally the head waits well under 1 ms.
 #define CAN_TX_MAX_HEAD_WAIT_US 10000U
 
-// when each queued frame went in, by queue slot
-static uint32_t can_tx_queued_us[PANDA_CAN_CNT][CAN_TX_BUFFER_SIZE];
+// when each host-lane frame went in, by slot
+static uint32_t can_tx_queued_us[PANDA_CAN_CNT][CAN_TX_HOST_SIZE];
 
-// push to a TX queue and note when, as one step. Call with interrupts disabled
+// push to bus_number's host lane and note when, as one step. Call with interrupts disabled
 static bool can_tx_push(uint8_t bus_number, const CANPacket_t *to_push) {
   can_ring *q = can_queues[bus_number];
   uint32_t slot = q->w_ptr;
@@ -175,7 +217,7 @@ static bool can_tx_push(uint8_t bus_number, const CANPacket_t *to_push) {
   return pushed;
 }
 
-// true if the frame at the head of bus_number's TX queue has waited more than CAN_TX_MAX_HEAD_WAIT_US (SPI admission)
+// true if the frame at the head of bus_number's host lane has waited more than CAN_TX_MAX_HEAD_WAIT_US (SPI admission)
 bool can_tx_head_waited_too_long(uint8_t bus_number) {
   bool waited = false;
   ENTER_CRITICAL();
@@ -192,8 +234,8 @@ void can_tx_note_wait_nack(uint8_t bus_number) {
   can_tx_wait_nack[bus_number] += 1U;
 }
 
-static void can_tx_note_depth(uint8_t bus_number, uint32_t slots_empty) {
-  uint32_t depth = can_queues[bus_number]->fifo_size - 1U - slots_empty;
+static void can_tx_note_depth(uint8_t bus_number) {
+  uint32_t depth = can_tx_depth(bus_number);
   if (depth > can_tx_max_depth[bus_number]) {
     can_tx_max_depth[bus_number] = (uint16_t)depth;
   }
@@ -202,13 +244,13 @@ static void can_tx_note_depth(uint8_t bus_number, uint32_t slots_empty) {
 // Forward a received frame to bus_number (already checksummed). Called from the RX interrupt.
 void can_forward(const CANPacket_t *to_send, uint8_t bus_number) {
   if (bus_number < PANDA_CAN_CNT) {
-    const can_ring *q = can_queues[bus_number];
     bool queued = false;
-    ENTER_CRITICAL();  // the host (USB/SPI) also pushes: check and push as one
-    uint32_t empty = can_slots_empty(q);
-    if (empty > CAN_TX_HOST_RESERVE) {
-      queued = can_tx_push(bus_number, to_send);
-      can_tx_note_depth(bus_number, empty - 1U);
+    ENTER_CRITICAL();
+    if (can_slots_empty(can_fwd_queues[bus_number]) > 0U) {  // checked first: can_push prints when full
+      queued = can_push(can_fwd_queues[bus_number], to_send);
+    }
+    if (queued) {
+      can_tx_note_depth(bus_number);
     } else {
       can_tx_fwd_drop[bus_number] += 1U;
     }
@@ -222,7 +264,7 @@ void can_forward(const CANPacket_t *to_send, uint8_t bus_number) {
 void can_tx_stats_take(can_tx_stats_t *stats) {
   ENTER_CRITICAL();
   for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
-    stats->depth[i] = (uint16_t)(can_queues[i]->fifo_size - 1U - can_slots_empty(can_queues[i]));
+    stats->depth[i] = (uint16_t)can_tx_depth(i);
     stats->max_depth[i] = can_tx_max_depth[i];
     stats->fwd_drop[i] = can_tx_fwd_drop[i];
     stats->host_drop[i] = can_tx_host_drop[i];
@@ -257,8 +299,8 @@ bool can_check_checksum(CANPacket_t *packet) {
 }
 
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
-  // a host frame for a full queue is dropped before the safety hook sees it, so safety state never runs ahead of the
-  // wire. Forwarding leaves the host CAN_TX_HOST_RESERVE slots, so a slot found free here is still free at the push.
+  // a host frame for a full host lane is dropped before the safety hook sees it, so safety state never runs ahead of
+  // the wire. Only host frames go in the host lane, so a slot found free here is still free at the push.
   bool host_queue_full = !skip_tx_hook && (bus_number < PANDA_CAN_CNT) && (can_slots_empty(can_queues[bus_number]) == 0U);
   if (host_queue_full) {
     can_tx_host_drop[bus_number] += 1U;
@@ -278,7 +320,7 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
         // add CAN packet to send queue
         ENTER_CRITICAL();
         tx_buffer_overflow += can_tx_push(bus_number, to_push) ? 0U : 1U;
-        can_tx_note_depth(bus_number, can_slots_empty(can_queues[bus_number]));
+        can_tx_note_depth(bus_number);
         EXIT_CRITICAL();
         process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
       }

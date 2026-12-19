@@ -110,17 +110,16 @@ class TestPandaComms(unittest.TestCase):
           msgs = random_can_messages(200, bus=bus)
           packed = pack_can_buffer(msgs)
 
-          # Simulate USB bulk chunks
+          # Simulate USB bulk chunks, and check that they end up in the right buffers. The host lane holds 186 frames
+          # (CAN_TX_HOST_SIZE) and there is no TX interrupt here, so it is drained after each chunk, as the bus would
+          queue_msgs = []
+          pkt = libpanda_py.CANPacket()
           for buf in packed:
             for i in range(0, len(buf), CHUNK_SIZE):
               chunk_len = min(CHUNK_SIZE, len(buf) - i)
               lpp.comms_can_write(bytes(buf[i:i+chunk_len]), chunk_len)
-
-          # Check that they ended up in the right buffers
-          queue_msgs = []
-          pkt = libpanda_py.CANPacket()
-          while lpp.can_pop(TX_QUEUES[bus], pkt):
-            queue_msgs.append(unpackage_can_msg(pkt))
+              while lpp.can_pop(TX_QUEUES[bus], pkt):
+                queue_msgs.append(unpackage_can_msg(pkt))
 
           self.assertEqual(len(queue_msgs), len(msgs))
           self.assertEqual(queue_msgs, msgs)

@@ -42,6 +42,7 @@ class TestMainComms(unittest.TestCase):
 
   def test_harness(self):
     self.assertIn("PASS can_tx_stats_request", self.out.splitlines(), self.out)
+    self.assertIn("PASS clear_request_empties_both_lanes", self.out.splitlines(), self.out)
     self.assertEqual(self.returncode, 0, self.out)
 
   def test_can_tx_stats_decodes_the_compiled_reply(self):

@@ -23,6 +23,9 @@ can_ring *rx_q = &can_rx_q;
 can_ring *tx1_q = &can_tx1_q;
 can_ring *tx2_q = &can_tx2_q;
 can_ring *tx3_q = &can_tx3_q;
+can_ring *fwd1_q = &can_fwd1_q;
+can_ring *fwd2_q = &can_fwd2_q;
+can_ring *fwd3_q = &can_fwd3_q;
 
 #include "comms_definitions.h"
 extern uint32_t spi_can_tx_nack_count;  // drivers/spi.h, included below

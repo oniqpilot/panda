@@ -115,7 +115,7 @@ static void can_tx_stats_request(void) {
     can_forward(&pkt, 1U);   // bus 1: 40 queued
   }
   for (int i = 0; i < 300; i++) {
-    can_forward(&pkt, 2U);   // bus 2: 229 queued (the host reserve stays free), 71 dropped
+    can_forward(&pkt, 2U);   // bus 2: the forwarding lane's 229 queued, 71 dropped
   }
   can_tx_note_wait_nack(1U);  // two bus-1 writes refused behind a held head
   can_tx_note_wait_nack(1U);
@@ -138,7 +138,34 @@ static void can_tx_stats_request(void) {
   report("can_tx_stats_request");
 }
 
+// 0xf1 with a bus number empties both of that bus's TX lanes, the forwarding lane included, and no other bus's
+static void clear_request_empties_both_lanes(void) {
+  CANPacket_t pkt = {0};
+  pkt.addr = 0x100U;
+  can_set_checksum(&pkt);
+  can_tx_clear(1U);
+  can_tx_clear(2U);
+  for (int i = 0; i < 5; i++) {
+    can_forward(&pkt, 1U);            // bus 1 forwarding lane
+    can_forward(&pkt, 2U);
+    can_send(&pkt, 1U, true);         // bus 1 host lane
+  }
+  ControlPacket_t req = {0};
+  req.request = 0xf1U;
+  req.param1 = 1U;
+  (void)comms_control_handler(&req, NULL);
+  CHECK(can_tx_lanes_empty(1U));
+  CHECK(!can_tx_lanes_empty(2U));
+  uint8_t resp[USBPACKET_MAX_SIZE] = {0};
+  (void)control_read(0xc7U, resp);
+  can_tx_stats_t s;
+  (void)memcpy(&s, resp, sizeof(s));
+  CHECK((s.depth[1] == 0U) && (s.depth[2] == 5U));
+  report("clear_request_empties_both_lanes");
+}
+
 int main(void) {
   can_tx_stats_request();
+  clear_request_empties_both_lanes();
   return (failed == 0) ? 0 : 1;
 }

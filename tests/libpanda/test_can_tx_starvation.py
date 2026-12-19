@@ -22,7 +22,8 @@ from panda.python.spi import PandaSpiNackResponse
 from panda.tests.libpanda import libpanda_py
 
 lpp = libpanda_py.libpanda
-TX_QUEUES = (lpp.tx1_q, lpp.tx2_q, lpp.tx3_q)  # by bus number
+TX_QUEUES = (lpp.tx1_q, lpp.tx2_q, lpp.tx3_q)  # the host lanes, by bus number
+FWD_QUEUES = (lpp.fwd1_q, lpp.fwd2_q, lpp.fwd3_q)  # the forwarding lanes
 SAFETY_TX_BLOCKED = ctypes.c_uint32.in_dll(lpp, "safety_tx_blocked")
 TX_BUFFER_OVERFLOW = ctypes.c_uint32.in_dll(lpp, "tx_buffer_overflow")
 SPI_NACKS = ctypes.c_uint32.in_dll(lpp, "spi_can_tx_nack_count") if hasattr(lpp, "spi_can_tx_nack_count") else None
@@ -30,9 +31,8 @@ TIMER_US = ctypes.c_uint32.in_dll(lpp, "timer")  # board/fake_stm.h: microsecond
 MAX_HEAD_WAIT_US = 10000     # CAN_TX_MAX_HEAD_WAIT_US
 
 SPI_WRITE = 170              # MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER: the gate's "full write"
-CAPACITY = 415               # CAN_TX_BUFFER_SIZE - 1
-HOST_RESERVE = SPI_WRITE + 16
-FWD_MAX = CAPACITY - HOST_RESERVE  # 229: deepest a queue gets from forwarding alone
+HOST_CAPACITY = SPI_WRITE + 16  # CAN_TX_HOST_SIZE - 1: a host lane's usable slots
+FWD_MAX = 229                # CAN_TX_FWD_SIZE - 1: a forwarding lane's usable slots
 
 FD = bytes(range(32))  # a CAN-FD payload
 
@@ -46,7 +46,8 @@ def drain(q):
 
 
 def depth(bus):
-  return CAPACITY - lpp.can_slots_empty(TX_QUEUES[bus])
+  """frames queued for bus, both lanes"""
+  return (HOST_CAPACITY - lpp.can_slots_empty(TX_QUEUES[bus])) + (FWD_MAX - lpp.can_slots_empty(FWD_QUEUES[bus]))
 
 
 def forward(addr, bus, dat=FD):
@@ -100,16 +101,23 @@ def msg_of(pkt):
 
 
 def tx_pop(bus):
-  """the TX interrupt taking the next frame from a queue (process_can): None if there's none to send"""
+  """the TX interrupt taking the next frame for a bus (process_can's can_tx_next: host lane first): None if none"""
   pkt = libpanda_py.CANPacket()
-  return pkt if lpp.can_pop(TX_QUEUES[bus], ctypes.byref(pkt)) else None
+  return pkt if lpp.can_tx_next(bus, ctypes.byref(pkt)) else None
+
+
+def hold(bus):
+  """a frame of the panda's own (no safety hook) at the head of bus's host lane, waited past the bound"""
+  lpp.can_send(libpanda_py.make_CANPacket(0x7FF, bus, bytes(8)), bus, True)
+  TIMER_US.value += MAX_HEAD_WAIT_US + 1
+  assert lpp.can_tx_head_waited_too_long(bus)
 
 
 class TestCanTxStarvation(unittest.TestCase):
   def setUp(self):
     lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
     lpp.comms_can_reset()
-    for q in (lpp.rx_q, *TX_QUEUES):
+    for q in (lpp.rx_q, *TX_QUEUES, *FWD_QUEUES):
       drain(q)
     lpp.refresh_can_tx_slots_available()  # as can_clear does at init
     if hasattr(lpp, "can_tx_stats_take"):
@@ -125,7 +133,9 @@ class TestCanTxStarvation(unittest.TestCase):
     for _ in range(10):
       self.assertTrue(spi_write(control_write()))
     self.assertEqual([(0x1A0, 0), (0xCB, 0), (0x12A, 0)] * 10, drain(lpp.tx1_q))
-    self.assertEqual([(0xEA, 2)] * 10, drain(lpp.tx3_q)[-10:])  # behind the forwarded frames, none lost
+    # round 4: the copies have their own lane and go out ahead of the forwarded backlog
+    self.assertEqual([0xEA] * 10, [tx_pop(2).addr for _ in range(10)])
+    self.assertEqual(0x100, tx_pop(2).addr)
 
   def test_forwarding_is_capped_and_counted(self):
     for i in range(1000):
@@ -138,7 +148,7 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertEqual(0, s.fwd_drop[0] - self.base.fwd_drop[0])
     # a frame popped makes room for one more forwarded frame, not more
     drain_one = libpanda_py.CANPacket()
-    self.assertTrue(lpp.can_pop(lpp.tx3_q, ctypes.byref(drain_one)))
+    self.assertTrue(lpp.can_pop(lpp.fwd3_q, ctypes.byref(drain_one)))
     forward(0x100, 2)
     forward(0x101, 2)
     self.assertEqual(FWD_MAX, depth(2))
@@ -147,14 +157,28 @@ class TestCanTxStarvation(unittest.TestCase):
     for i in range(1000):
       forward(0x100 + (i % 0x80), 2)
     forward(0x200, 0)
-    self.assertEqual([(0x200, 0)], drain(lpp.tx1_q))
+    self.assertEqual([(0x200, 0)], drain(lpp.fwd1_q))
 
-  def test_host_frames_still_use_the_whole_queue(self):
-    # the host fills bus 2 itself (a bus that doesn't drain): its own frames take every slot, forwarding none
+  def test_host_and_forwarding_lanes_are_separate(self):
+    # the host fills its bus-2 lane itself (a bus that doesn't drain): forwarding still has its own lane
     self.assertTrue(fill(2))
-    self.assertEqual(CAPACITY, depth(2))
+    self.assertEqual(HOST_CAPACITY, depth(2))
     forward(0x100, 2)
-    self.assertEqual(CAPACITY, depth(2))
+    self.assertEqual(HOST_CAPACITY + 1, depth(2))
+    self.assertEqual(0xEA, tx_pop(2).addr)  # host lane first
+
+  def test_a_bus_is_idle_only_with_both_lanes_empty(self):
+    # can_send_behind (fdcan.h) puts the panda's held frame straight into the TX FIFO only on an idle bus
+    self.assertTrue(lpp.can_tx_lanes_empty(2))
+    forward(0x100, 2)
+    self.assertFalse(lpp.can_tx_lanes_empty(2))  # a forwarded frame alone keeps the bus busy
+    self.assertTrue(lpp.can_tx_lanes_empty(0))
+    self.assertEqual(0x100, tx_pop(2).addr)
+    self.assertTrue(lpp.can_tx_lanes_empty(2))
+    self.assertTrue(spi_write([(0xEA, FD, 2)]))
+    self.assertFalse(lpp.can_tx_lanes_empty(2))  # and so does a host frame alone
+    self.assertEqual(0xEA, tx_pop(2).addr)
+    self.assertTrue(lpp.can_tx_lanes_empty(2))
 
   def test_write_with_a_frame_for_a_full_bus_is_refused_whole(self):
     # bus 2 doesn't drain at all (camera gone): the host's own copies fill it
@@ -166,7 +190,7 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertFalse(spi_write([(0xEA, FD, 2)]))
     self.assertFalse(spi_write(control_write()))
     self.assertEqual([], drain(lpp.tx1_q))
-    self.assertEqual(CAPACITY, depth(2))
+    self.assertEqual(HOST_CAPACITY, depth(2))
     self.assertEqual(overflow, TX_BUFFER_OVERFLOW.value)
     self.assertEqual(nacks + 2, SPI_NACKS.value)
     s = stats()
@@ -181,7 +205,7 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertTrue(fill(0, leave=1))
     overflow = TX_BUFFER_OVERFLOW.value
     self.assertFalse(spi_write(control_write()))
-    self.assertEqual(CAPACITY - 1, depth(0))
+    self.assertEqual(HOST_CAPACITY - 1, depth(0))
     self.assertEqual(0, depth(2))
     self.assertEqual(overflow, TX_BUFFER_OVERFLOW.value)
     # bus 0 drains two frames: now all three fit, and the retried write goes in whole
@@ -200,9 +224,9 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertTrue(lpp.can_tx_check_min_slots_free(SPI_WRITE))
     overflow = TX_BUFFER_OVERFLOW.value
     self.assertFalse(spi_write([(0x100 + i, b"", 0) for i in range(SPI_WRITE + 1)]))
-    self.assertEqual(CAPACITY - SPI_WRITE, depth(0))
+    self.assertEqual(HOST_CAPACITY - SPI_WRITE, depth(0))
     self.assertTrue(spi_write([(0x100 + i, b"", 0) for i in range(SPI_WRITE)]))
-    self.assertEqual(CAPACITY, depth(0))
+    self.assertEqual(HOST_CAPACITY, depth(0))
     self.assertEqual(overflow, TX_BUFFER_OVERFLOW.value)
 
   def test_start_of_a_split_frame_goes_in_while_another_bus_is_full(self):
@@ -258,7 +282,7 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertFalse(lpp.spi_can_tx_write(one_bus0 + one_bus2[:10], len(one_bus0) + 10))
     # a bus-2 frame that fits, then the start of the next one
     self.assertTrue(lpp.spi_can_tx_write(one_bus2 + one_bus2[:10], len(one_bus2) + 10))
-    self.assertEqual(CAPACITY, depth(2))
+    self.assertEqual(HOST_CAPACITY, depth(2))
     # the rest of that frame completes in the next write: it counts for bus 2, which is now full
     rest = one_bus2[10:]
     self.assertFalse(lpp.can_tx_write_admissible(rest, len(rest)))
@@ -266,7 +290,7 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertTrue(lpp.can_pop(lpp.tx3_q, ctypes.byref(drain_one)))
     self.assertTrue(lpp.can_tx_write_admissible(rest, len(rest)))
     self.assertTrue(lpp.spi_can_tx_write(rest, len(rest)))
-    self.assertEqual(CAPACITY, depth(2))
+    self.assertEqual(HOST_CAPACITY, depth(2))
 
   def test_frames_for_other_buses_need_no_room(self):
     # bus 3 does not exist: its frames need no slot (can_send drops them, as it always has)
@@ -299,21 +323,28 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertFalse(lpp.can_tx_head_waited_too_long(0))
     self.assertTrue(spi_write(control_write(4)[:3]))     # drained: admitted again
 
-  def test_forwarded_backlog_head_refuses_only_its_bus(self):
+  def test_forwarded_backlog_never_holds_up_the_host(self):
+    # round 4: a forwarded backlog that has waited however long refuses nothing, and the copy goes out next
     TIMER_US.value = 6_000_000
     for i in range(20):
       forward(0x100 + i, 2)
-    TIMER_US.value += MAX_HEAD_WAIT_US + 1
-    self.assertFalse(spi_write(control_write(1)[3:]))    # a copy would wait behind 10 ms of forwarded frames
+    TIMER_US.value += 10 * MAX_HEAD_WAIT_US
+    self.assertFalse(lpp.can_tx_head_waited_too_long(2))
+    self.assertTrue(spi_write(control_write(1)[3:]))
+    self.assertEqual(0xEA, tx_pop(2).addr)
+    self.assertEqual([0x100 + i for i in range(20)], [tx_pop(2).addr for _ in range(20)])
+
+  def test_held_host_head_refuses_only_its_bus(self):
+    TIMER_US.value = 6_500_000
+    hold(2)
+    self.assertFalse(spi_write(control_write(1)[3:]))    # a copy would wait behind a host frame held 10 ms
     self.assertTrue(spi_write(control_write(1)[:3]))     # bus 0 is not held up
-    self.assertEqual(20, depth(2))
 
   def test_refused_write_never_reaches_the_safety_hook(self):
     flags = int(HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.CANFD_ANGLE_STEERING)
     lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, flags)
     TIMER_US.value = 7_000_000
-    forward(0x100, 0)
-    TIMER_US.value += MAX_HEAD_WAIT_US + 1
+    hold(0)
     blocked = SAFETY_TX_BLOCKED.value
     # 0x123 is not an allowed address: the hook would block and echo it. Behind the held head it never gets there
     self.assertFalse(spi_write([(0x123, bytes(8), 0)]))
@@ -325,7 +356,7 @@ class TestCanTxStarvation(unittest.TestCase):
       forward(0x100 + i, 1)
     for _ in range(40):
       drain_one = libpanda_py.CANPacket()
-      lpp.can_pop(lpp.tx2_q, ctypes.byref(drain_one))
+      lpp.can_pop(lpp.fwd2_q, ctypes.byref(drain_one))
     s = stats()
     self.assertEqual(50, s.max_depth[1])
     self.assertEqual(10, s.depth[1])
@@ -371,7 +402,7 @@ class TestPythonCanSend(unittest.TestCase):
     with self.assertRaises(PandaSpiNackResponse):
       self.panda.can_send_many([[a, d, b] for a, d, b in control_write()], timeout=10)
     self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
-    self.assertEqual(CAPACITY, depth(2))
+    self.assertEqual(HOST_CAPACITY, depth(2))
     self.assertEqual({0}, write_buses(self.panda._handle.writes[0]))
     self.assertTrue(all(write_buses(w) == {2} for w in self.panda._handle.writes[1:]))
 
@@ -405,10 +436,8 @@ class TestAcceptedCopiesReachTheBus(unittest.TestCase):
     return bytes(dat)
 
   def hold(self, bus):
-    """a frame for bus that has waited past the bound at its queue's head"""
-    forward(0x100, bus)
-    TIMER_US.value += MAX_HEAD_WAIT_US + 1
-    self.assertTrue(lpp.can_tx_head_waited_too_long(bus))
+    """a host-lane frame for bus that has waited past the bound at its head (the bus is stalled)"""
+    hold(bus)
 
   def queued(self, bus):
     """everything in bus's queue, as (addr, data)"""
@@ -491,13 +520,15 @@ class TestAcceptedCopiesReachTheBus(unittest.TestCase):
 
 
 class Seg30LoadModel:
-  """The seg-30 load with the real queues, SPI endpoint (admission by room and head wait) and TX queues:
+  """The seg-30 load with the real lanes, SPI endpoint (admission by room and head wait) and TX order (can_tx_next):
   3320 fr/s forwarded 0 -> 2; bus 2 sends 3350 fr/s, 2850 fr/s for 1.2 s (the slowdown), then 3990 fr/s; bus 0 sends
   whatever is queued; the host sends control_write() every 10 ms. pandad's send thread (Panda::can_send): the oldest
   message first, each bus's frames as their own write, retried every 0.2 ms while NACKed; a bus write is given up after
   BUS_NACK_BUDGET (sendcan_age.h) or once its message is max_age old. max_age_ms None: no stale drop (under 1 s).
   Every frame the panda ACKed is counted, so a test can check that each one left its queue (none dropped after the
-  safety hook)."""
+  safety hook). Forwarded frames carry their forwarding time and cycle through 128 addresses (one every ~39 ms each,
+  a stand-in for the car's periodic frames the camera reads), so the camera's view of them can be measured."""
+  FWD_ADDRS = 0x80
   DT = 1e-4
   BUS_NACK_BUDGET = 5e-3
 
@@ -512,6 +543,11 @@ class Seg30LoadModel:
     self.given_up = [0, 0, 0]  # bus writes the host gave up on, by bus
     self.stall = 0.0         # longest run of NACKs
     self.msg_time = {}
+    self.copy_left = []      # when each MDPS copy left the bus-2 queue
+    self.fwd_lat = []        # forwarded frame: forwarding to leaving the bus-2 queue
+    self.fwd_last = {}       # forwarded address -> when it last left the queue
+    self.fwd_gap = 0.0       # longest time between two frames of one forwarded address leaving the queue
+    self.n_fwd = 0
 
   def bus2_rate(self, t):
     return 3350 if t < 0.5 else (2850 if t < 1.7 else 3990)
@@ -522,6 +558,12 @@ class Seg30LoadModel:
   def left_bus2(self, t, pkt):
     if pkt.addr == 0xEA:
       self.copy_waits.append(t - self.msg_time[msg_of(pkt)])
+      self.copy_left.append(t)
+    else:
+      self.fwd_lat.append(t - (msg_of(pkt) - 1_000_000) / 1e6)
+      if pkt.addr in self.fwd_last:
+        self.fwd_gap = max(self.fwd_gap, t - self.fwd_last[pkt.addr])
+      self.fwd_last[pkt.addr] = t
 
   def run(self, seconds=3.0):
     pending = []  # message numbers, oldest first
@@ -536,7 +578,8 @@ class Seg30LoadModel:
       TIMER_US.value = 1_000_000 + int(round(t * 1e6))
       rx_acc += 3320 * self.DT
       while rx_acc >= 1.0:
-        forward(0x100 + (step % 0x80), 2)
+        forward(0x100 + (self.n_fwd % self.FWD_ADDRS), 2, TIMER_US.value.to_bytes(4, "little") + FD[4:])
+        self.n_fwd += 1
         rx_acc -= 1.0
       drain_acc = min(drain_acc + self.bus2_rate(t) * self.DT, 2.0)
       while drain_acc >= 1.0 and (pkt := tx_pop(2)) is not None:
@@ -613,7 +656,8 @@ class TestSeg30Load(unittest.TestCase):
       f"stale messages dropped {m.stale_msgs}",
       f"bus writes given up {m.given_up}",
       f"MDPS copies ACKed {m.acked[2]}, sent {len(m.copy_waits)}" +
-      (f" (max wait {max(m.copy_waits) * 1e3:.1f} ms)" if m.copy_waits else ""),
+      (f" (max wait {max(m.copy_waits) * 1e3:.1f} ms, longest gap {self.copy_gap(m) * 1e3:.1f} ms)" if m.copy_waits else ""),
+      f"forwarded to bus 2: max latency {max(m.fwd_lat) * 1e3:.1f} ms, longest gap per address {m.fwd_gap * 1e3:.1f} ms",
       f"tx overflow {TX_BUFFER_OVERFLOW.value - self.overflow}",
     ]))
     s = stats()
@@ -622,6 +666,10 @@ class TestSeg30Load(unittest.TestCase):
     print(" ".join([f"{name}: forwarded frames dropped {self.delta['fwd_drop']}, host frames dropped for a full queue",
                     f"{self.delta['host_drop']}, writes refused behind a held head {self.delta['wait_nack']}"]))
     return late
+
+  @staticmethod
+  def copy_gap(m):
+    return max((b - a for a, b in zip(m.copy_left, m.copy_left[1:])), default=0.0)
 
   def assert_every_acked_frame_left(self, m):
     # nothing the safety hook accepted is dropped: every ACKed host frame left its queue or is still in it
@@ -639,13 +687,15 @@ class TestSeg30Load(unittest.TestCase):
     self.assertEqual(900, len(m.bus0_left))
     self.assertLess(max(m.bus0_left), 0.001)
     self.assertEqual(0, m.stale_msgs)
-    self.assertEqual(0, m.given_up[0])
-    self.assertEqual(0, self.delta["wait_nack"][0])
-    # MDPS copies that would wait behind the forwarded backlog are refused before the safety hook and given up by the
-    # host; the ones that go in leave soon after
-    self.assertGreater(m.given_up[2], 0)
-    self.assertEqual(300, m.acked[2] + m.given_up[2])
-    self.assertLess(max(m.copy_waits), 0.030)
+    self.assertEqual([0, 0, 0], m.given_up)
+    self.assertEqual([0, 0, 0], self.delta["wait_nack"])
+    # round 4: every MDPS copy goes in and out ahead of the forwarded backlog, one frame slot behind at most
+    self.assertEqual(300, m.acked[2])
+    self.assertEqual(300, len(m.copy_waits))
+    self.assertLess(max(m.copy_waits), 0.001)
+    self.assertLess(self.copy_gap(m), 0.011)       # one every 10 ms, never a gap
+    # forwarding pays for it with at most one frame slot per copy: its lane is still capped at 229 frames
+    self.assertLess(max(m.fwd_lat), (FWD_MAX + 1) / 2850 + 0.005)
 
   def test_bus2_stuck(self):
     # the car's control frames on bus 0 keep going: only the bus-2 writes are refused, and the host gives those up
@@ -659,6 +709,9 @@ class TestSeg30Load(unittest.TestCase):
     self.assertEqual(0, m.stale_msgs)
     self.assertEqual(0, m.given_up[0])
     self.assertGreater(m.given_up[2], 300)
+    # the bus-2 host lane is refused only once its own head (a copy) has waited 10 ms, not for the forwarded backlog
+    self.assertLess(max(m.copy_waits), 0.001)
+    self.assertLess(self.copy_gap(m), 0.011)
 
   def test_bus0_stalled(self):
     # frames queued before bus 0 stalled wait it out and go (late); new bus-0 writes are refused once the head has
@@ -671,6 +724,11 @@ class TestSeg30Load(unittest.TestCase):
     held = [a for a in m.bus0_left if a > MAX_HEAD_WAIT_US / 1e6]
     self.assertLessEqual(len(held), 2 * 3)        # at most two messages went in during the stall (the second at the bound)
     self.assertLessEqual(max(m.bus0_left), 0.101)
+    # the copies to the camera are only delayed by the host spending its NACK budget on bus 0 first, never refused
+    self.assertEqual(0, m.given_up[2])
+    self.assertEqual(0, self.delta["wait_nack"][2])
+    self.assertEqual(300, len(m.copy_waits))
+    self.assertLess(self.copy_gap(m), 0.010 + Seg30LoadModel.BUS_NACK_BUDGET + 0.001)
 
 
 if __name__ == "__main__":

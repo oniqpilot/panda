@@ -188,14 +188,21 @@ static void in_another_irq(uint32_t us) {
   timer_runs(us, false);
 }
 
-// every queued frame goes out
+static const char *fail_why;  // the first failed check of the running scenario (defined with the scenarios)
+
+// every queued frame goes out (bounded: a frame that never leaves fails the scenario instead of hanging the harness)
 static void tx_done_all(void) {
   bool busy = true;
-  while (busy) {
+  for (uint32_t n = 0U; busy; n++) {
+    if (n > 10000U) {
+      if (fail_why == NULL) {
+        fail_why = "tx_done_all: TX lanes never emptied";
+      }
+      break;
+    }
     busy = false;
     for (uint8_t c = 0U; c < PANDA_CAN_CNT; c++) {
-      const can_ring *q = can_queues[BUS_NUM_FROM_CAN_NUM(c)];
-      if (((cans[c]->TXFQS & FDCAN_TXFQS_TFQF) != 0U) || (q->w_ptr != q->r_ptr)) {
+      if (((cans[c]->TXFQS & FDCAN_TXFQS_TFQF) != 0U) || !can_tx_lanes_empty(BUS_NUM_FROM_CAN_NUM(c))) {
         tx_done(c);
         busy = true;
       }
@@ -297,7 +304,7 @@ static void other(uint8_t can_number, uint32_t addr, uint8_t seed) {
 static void reset(uint16_t param) {
   (void)memset((void *)RAM_BASE, 0, RAM_SIZE);
   for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
-    can_clear(can_queues[i]);
+    can_tx_clear(i);
   }
   can_clear(&can_rx_q);
   (void)memset(can_behind, 0, sizeof(can_behind));
@@ -827,20 +834,19 @@ static void forwarding_backlog_leaves_host_room(void) {
   reset(IONIQ_9);
   can_tx_stats_t before = {0};
   can_tx_stats_take(&before);
-  const can_ring *q2 = can_queues[2];
-  uint32_t capacity = q2->fifo_size - 1U;
+  uint32_t fwd_capacity = CAN_TX_FWD_SIZE - 1U;
   for (int i = 0; i < 600; i++) {
     other(car_can, 0x100U, (uint8_t)i);  // the RX interrupt forwards it to bus 2
   }
   CHECK(count(2U, 0x100U) == 1);  // the first one sits in the TX FIFO, the rest queue behind it
-  CHECK(can_slots_empty(q2) == CAN_TX_HOST_RESERVE);
+  CHECK(can_slots_empty(can_queues[2]) == (CAN_TX_HOST_SIZE - 1U));  // the host lane is untouched
   CHECK(can_tx_check_min_slots_free(MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER));  // the host's write still goes in
   can_tx_stats_t after = {0};
   can_tx_stats_take(&after);
-  CHECK((after.fwd_drop[2] - before.fwd_drop[2]) == (600U - 1U - (capacity - CAN_TX_HOST_RESERVE)));
-  CHECK(after.max_depth[2] == (capacity - CAN_TX_HOST_RESERVE));
+  CHECK((after.fwd_drop[2] - before.fwd_drop[2]) == (600U - 1U - fwd_capacity));
+  CHECK(after.max_depth[2] == fwd_capacity);
   CHECK((after.fwd_drop[0] - before.fwd_drop[0]) == 0U);
-  // the host's frames: an LFA frame for the car goes out on bus 0, an MDPS copy queues on bus 2
+  // the host's frames: an LFA frame for the car goes out on bus 0
   CANPacket_t lfa = {0};
   lfa.addr = 0x12AU;
   lfa.data_len_code = 10U;  // 16 bytes, no steer request: allowed while not engaged
@@ -857,10 +863,10 @@ static void forwarding_backlog_leaves_host_room(void) {
   // bus 2 recovers: the backlog drains and forwarding takes the freed slots again (drains only a capped backlog,
   // so tx_log holds it)
   if (fail_why == NULL) {
-    for (uint32_t i = 0U; i < capacity; i++) {
+    for (uint32_t i = 0U; i < (fwd_capacity + 1U); i++) {
       tx_done(2U);
     }
-    CHECK(can_slots_empty(q2) == capacity);
+    CHECK(can_tx_lanes_empty(2U));
     other(car_can, 0x101U, 1U);
     CHECK(count(2U, 0x101U) == 1);
   }
@@ -907,11 +913,11 @@ static void accepted_host_frame_sent_however_late(void) {
   CHECK(returned(0x12AU) == 2);
   CHECK(can_queues[0]->w_ptr == can_queues[0]->r_ptr);
   CHECK(!can_tx_head_waited_too_long(0U));  // drained: admission opens again
-  // forwarded frames are timed the same way (a write queued behind them would wait as long)
+  // a held forwarded frame doesn't hold up host admission: host frames go ahead of it (round 4)
   other(car_can, 0x100U, 1U);   // into bus 2's TX FIFO
-  other(car_can, 0x100U, 2U);   // queued
+  other(car_can, 0x100U, 2U);   // queued in the forwarding lane
   advance(CAN_TX_MAX_HEAD_WAIT_US + 1U);
-  CHECK(can_tx_head_waited_too_long(2U));
+  CHECK(!can_tx_head_waited_too_long(2U));
   tx_done(2U);
   CHECK(count(2U, 0x100U) == 2);
   CHECK(!can_tx_head_waited_too_long(2U));
@@ -930,8 +936,8 @@ static void canfd24(uint32_t addr, uint8_t *dat) {
   dat[1] = crc >> 8;
 }
 
-static void accepted_mdps_copy_sent_however_late(void) {
-  reset(IONIQ_9);
+// the camera asks for Lv2 1 and the real MDPS arrives: openpilot's copy of it, which the safety hook accepts
+static CANPacket_t mdps_copy(void) {
   uint8_t cam[24] = {0};
   cam[2] = 1U;          // counter
   cam[3] = 1U << 4;     // ADAS_ActvACILvl2Sta 1: the camera's request
@@ -942,7 +948,6 @@ static void accepted_mdps_copy_sent_however_late(void) {
   mdps[18] = 1U;        // MDPS_ADASAciActvSta_Lv2 1
   canfd24(0xEAU, mdps);
   rx(car_can, 0xEAU, mdps, 12U);
-  other(car_can, 0x100U, 1U);  // forwarded to bus 2: sits in its TX FIFO, bus 2 is busy
   CANPacket_t copy = {0};
   copy.addr = 0xEAU;
   copy.bus = 2U;
@@ -950,6 +955,13 @@ static void accepted_mdps_copy_sent_however_late(void) {
   copy.data_len_code = 12U;
   (void)memcpy(copy.data, mdps, 24U);  // the real frame, the camera's request (1) in the Lv2 nibble
   can_set_checksum(&copy);
+  return copy;
+}
+
+static void accepted_mdps_copy_sent_however_late(void) {
+  reset(IONIQ_9);
+  CANPacket_t copy = mdps_copy();
+  other(car_can, 0x100U, 1U);  // forwarded to bus 2: sits in its TX FIFO, bus 2 is busy
   int blocked = (int)safety_tx_blocked;
   can_send(&copy, 2U, false);
   CHECK((int)safety_tx_blocked == blocked);       // the hook accepted it
@@ -962,6 +974,33 @@ static void accepted_mdps_copy_sent_however_late(void) {
   tx_done(2U);
   CHECK(completed(2U, 0xEAU) == 1);
   report("accepted_mdps_copy_sent_however_late");
+}
+
+// PM round 4: a host frame goes out ahead of a forwarded backlog on its bus. Behind 229 forwarded frames, an accepted
+// MDPS copy waits only for the frame already in the TX FIFO, then the backlog resumes in order.
+static void host_copy_ahead_of_forwarding_backlog(void) {
+  reset(IONIQ_9);
+  CANPacket_t copy = mdps_copy();
+  for (int i = 0; i < 300; i++) {
+    other(car_can, 0x100U + ((uint32_t)i % 0x80U), (uint8_t)i);  // bus 2 backs up: 1 in the TX FIFO, 229 queued
+  }
+  int forwarded = count(2U, 0x100U);
+  CHECK(forwarded == 1);
+  int blocked = (int)safety_tx_blocked;
+  can_send(&copy, 2U, false);
+  CHECK((int)safety_tx_blocked == blocked);   // accepted
+  advance(CAN_TX_MAX_HEAD_WAIT_US * 5U);       // the forwarded backlog has waited 50 ms: host admission doesn't care
+  CHECK(can_tx_depth(2U) == (CAN_TX_FWD_SIZE - 1U + 1U));
+  int before = tx_n;
+  tx_done(2U);                                 // the forwarded frame in the TX FIFO completes
+  CHECK(tx_n == (before + 1));
+  if (tx_n == (before + 1)) {
+    CHECK(tx_log[before].addr == 0xEAU);       // the copy is next, one frame slot later
+  }
+  tx_done(2U);
+  CHECK(completed(2U, 0xEAU) == 1);
+  CHECK(tx_log[tx_n - 1].addr == 0x101U);      // then the backlog resumes in order
+  report("host_copy_ahead_of_forwarding_backlog");
 }
 
 int main(void) {
@@ -992,5 +1031,6 @@ int main(void) {
   forwarding_backlog_leaves_host_room();
   accepted_host_frame_sent_however_late();
   accepted_mdps_copy_sent_however_late();
+  host_copy_ahead_of_forwarding_backlog();
   return (failed == 0) ? 0 : 1;
 }

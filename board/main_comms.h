@@ -379,7 +379,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         can_clear(&can_rx_q);
       } else if (req->param1 < PANDA_CAN_CNT) {
         print("Clearing CAN Tx queue\n");
-        can_clear(can_queues[req->param1]);
+        can_tx_clear((uint8_t)req->param1);
       } else {
         print("Clearing CAN CAN ring buffer failed: wrong bus number\n");
       }
