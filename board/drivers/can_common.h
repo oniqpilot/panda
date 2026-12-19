@@ -298,6 +298,34 @@ bool can_check_checksum(CANPacket_t *packet) {
   return (calculate_checksum((uint8_t *) packet, CANPACKET_HEAD_SIZE + GET_LEN(packet)) == 0U);
 }
 
+// A host frame safety_tx_hook just accepted can stop the safety mode forwarding its address to the bus it goes to: a
+// Hyundai MDPS copy (0xEA, bus 2) keeps the real MDPS from the camera, a cluster copy (0x161, bus 0) keeps the camera's
+// next 0x161 from the cluster. Frames of that address already in the bus's forwarding lane were let through before, and
+// the host lane goes first (can_tx_next): left there they would reach the receiver after the copy, an older counter
+// after a newer one. So they are removed, each one the safety mode no longer forwards from the bus it came from (its bus
+// field, set by can_rx) to this bus. Only forwarded frames are removed: nothing safety_tx_hook accepted is dropped.
+// Only frames of the accepted address are checked, so an empty lane or a lane without that address costs one scan.
+// Call with the safety memory open (mpu_safety_open): it asks safety_fwd_hook.
+static void can_tx_purge_forwarded(uint8_t bus_number, uint32_t addr) {
+  can_ring *q = can_fwd_queues[bus_number];
+  ENTER_CRITICAL();
+  uint32_t keep = q->r_ptr;
+  uint32_t i = q->r_ptr;
+  while (i != q->w_ptr) {
+    const CANPacket_t *f = &q->elems[i];
+    bool purge = (f->addr == addr) && (safety_fwd_hook((int)f->bus, (int)addr) != (int)bus_number);
+    if (!purge) {
+      if (keep != i) {
+        q->elems[keep] = q->elems[i];
+      }
+      keep = (keep + 1U) % q->fifo_size;
+    }
+    i = (i + 1U) % q->fifo_size;
+  }
+  q->w_ptr = keep;
+  EXIT_CRITICAL();
+}
+
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   // a host frame for a full host lane is dropped before the safety hook sees it, so safety state never runs ahead of
   // the wire. Only host frames go in the host lane, so a slot found free here is still free at the push.
@@ -312,6 +340,9 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
       mpu_safety_open();
       tx_allowed = safety_tx_hook(to_push) != 0;
       held = tx_allowed && safety_tx_held(to_push);
+      if (tx_allowed && !held && (bus_number < PANDA_CAN_CNT)) {
+        can_tx_purge_forwarded(bus_number, to_push->addr);
+      }
       mpu_safety_close();
     }
     if (tx_allowed) {

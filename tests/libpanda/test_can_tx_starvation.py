@@ -167,6 +167,16 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertEqual(HOST_CAPACITY + 1, depth(2))
     self.assertEqual(0xEA, tx_pop(2).addr)  # host lane first
 
+  def test_host_frame_keeps_forwarded_frames_still_forwarded(self):
+    # round 5: a host frame removes queued forwarded frames of its address only where the safety mode no longer forwards
+    # them from the bus they came from; passthrough forwards 0 <-> 2 throughout, so all of them stay, in order
+    lpp.set_safety_hooks(CarParams.SafetyModel.allOutput, 1)
+    for i in range(3):
+      lpp.can_forward(libpanda_py.make_CANPacket(0x300, 0, bytes([i]) * 8), 2)
+    self.assertTrue(spi_write([(0x300, bytes(8), 2)]))
+    self.assertEqual([0x300] * 4, [tx_pop(2).addr for _ in range(4)])
+    self.assertIsNone(tx_pop(2))
+
   def test_a_bus_is_idle_only_with_both_lanes_empty(self):
     # can_send_behind (fdcan.h) puts the panda's held frame straight into the TX FIFO only on an idle bus
     self.assertTrue(lpp.can_tx_lanes_empty(2))
@@ -479,6 +489,65 @@ class TestAcceptedCopiesReachTheBus(unittest.TestCase):
     TIMER_US.value += 200_000
     self.assertFalse(spi_write([(0xEA, self.mdps(), 2)]))  # the next copy is refused, not queued behind it
     self.assertEqual((0xEA, copy), self.queued(2)[0])      # the accepted one still goes, first
+
+  # round 5: the first accepted copy removes the queued forwarded frames of its address, so the receiver never gets an
+  # older counter after the copy (the host lane goes first)
+  def real_mdps(self, counter):
+    """a real MDPS (bus 0) through the RX path: the fwd hook decides, the RX hook sees it, forwarded to bus 2 if allowed"""
+    _, dat, _ = self.packer.make_can_msg("MDPS", 0, {"MDPS_ADASAciActvSta_Lv2": 1, "MDPS_EstStrAnglVal": 0,
+                                                     "COUNTER": counter})
+    fwd = lpp.safety_fwd_hook(0, 0xEA)
+    self.assertTrue(lpp.safety_rx_hook(libpanda_py.make_CANPacket(0xEA, 0, dat)))
+    if fwd == 2:
+      lpp.can_forward(libpanda_py.make_CANPacket(0xEA, 0, dat), 2)
+    return bytes(dat), fwd == 2
+
+  def mdps_backlog(self):
+    """bus 2 backed up with real MDPS frames 11-15 (forwarded, no copy yet) between other forwarded frames"""
+    lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9)
+    self.rx("LFA_ALT", 2, {"ADAS_ActvACILvl2Sta": 1})
+    for i in range(MDPS_FWD_UNBLOCK_FRAMES + 1):     # the real MDPS is kept from the camera until it has run copy-free
+      self.real_mdps(i)
+    self.queued(2)
+    for i in range(5):
+      forward(0x100 + i, 2)
+      self.rx("LFA_ALT", 2, {"ADAS_ActvACILvl2Sta": 1})  # the camera's request stays fresh
+      last, fwd = self.real_mdps(11 + i)
+      self.assertTrue(fwd)
+    self.assertEqual(10, depth(2))
+    return last
+
+  def test_first_mdps_copy_removes_the_queued_real_frames(self):
+    copy = self.mdps_backlog()                         # the copy of real frame 15: the real frame, counter 15
+    self.assertTrue(spi_write([(0xEA, copy, 2)]))
+    self.assertFalse(self.camera_gets_real_mdps())
+    # the camera gets the copy, then the rest of the backlog without the older real frames (counters 11-15)
+    self.assertEqual([(0xEA, copy)] + [(0x100 + i, FD) for i in range(5)],
+                     [(a, d[:len(FD)] if a != 0xEA else d) for a, d in self.queued(2)])
+    self.rx("LFA_ALT", 2, {"ADAS_ActvACILvl2Sta": 1})
+    real6, fwd = self.real_mdps(16)
+    self.assertFalse(fwd)                              # blocked from now on: only copies reach the camera
+    self.assertTrue(spi_write([(0xEA, real6, 2)]))
+    self.assertEqual([(0xEA, real6)], self.queued(2))
+
+  def test_refused_mdps_copy_removes_nothing(self):
+    copy = self.mdps_backlog()
+    self.hold(2)
+    self.assertFalse(spi_write([(0xEA, copy, 2)]))      # refused before the hook: the real frames stay, in order
+    self.assertEqual([0x7FF] + [a for i in range(5) for a in (0x100 + i, 0xEA)], [a for a, _ in self.queued(2)])
+
+  def test_first_cluster_copy_removes_the_queued_camera_frames(self):
+    lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9 | int(HyundaiSafetyFlags.LONG))
+    for i in range(3):                                 # bus 0 backed up with the camera's 0x161 frames
+      forward(0x200 + i, 0)
+      cam, fwd = self.camera_cluster()
+      self.assertTrue(fwd)
+      lpp.can_forward(libpanda_py.make_CANPacket(CLUSTER, 2, cam), 0)
+    self.assertEqual(6, depth(0))
+    self.assertTrue(spi_write([(CLUSTER, cam, 0)]))     # the copy of the newest camera frame
+    q = self.queued(0)
+    self.assertEqual([CLUSTER, 0x200, 0x201, 0x202], [a for a, _ in q])
+    self.assertEqual(cam, q[0][1])
 
   # cluster copy (0x161, bus 0): openpilot longitudinal with angle steering only
   def camera_cluster(self):

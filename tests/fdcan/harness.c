@@ -1003,6 +1003,58 @@ static void host_copy_ahead_of_forwarding_backlog(void) {
   report("host_copy_ahead_of_forwarding_backlog");
 }
 
+// round 5: the real MDPS frames forwarded to the backed-up bus 2 before the first copy are removed when the copy is
+// accepted, so the camera never gets an older counter after the copy (the copy keeps the real frame's counter)
+static void copy_removes_queued_real_mdps(void) {
+  reset(IONIQ_9);
+  other(car_can, 0x100U, 0U);  // bus 2 busy: this one sits in its TX FIFO
+  uint8_t cam[24] = {0};
+  cam[3] = 1U << 4;            // ADAS_ActvACILvl2Sta 1
+  uint8_t mdps[24] = {0};
+  mdps[18] = 1U;               // MDPS_ADASAciActvSta_Lv2 1
+  for (uint8_t n = 1U; n <= 12U; n++) {
+    cam[2] = n;
+    canfd24(0xCBU, cam);
+    rx(2U, 0xCBU, cam, 12U);
+    mdps[2] = n;
+    canfd24(0xEAU, mdps);
+    rx(car_can, 0xEAU, mdps, 12U);  // forwarded to the camera once the real MDPS has run copy-free
+    other(car_can, 0x110U + n, n);
+  }
+  CHECK(safety_fwd_hook(0, 0xEA) == 2);  // the real MDPS still reaches the camera: some of it is queued
+  int real_queued = 0;
+  for (uint32_t i = can_fwd3_q.r_ptr; i != can_fwd3_q.w_ptr; i = (i + 1U) % can_fwd3_q.fifo_size) {
+    real_queued += (can_fwd3_q.elems[i].addr == 0xEAU) ? 1 : 0;
+  }
+  CHECK(real_queued >= 5);
+  CANPacket_t copy = {0};
+  copy.addr = 0xEAU;
+  copy.bus = 2U;
+  copy.fd = 1U;
+  copy.data_len_code = 12U;
+  (void)memcpy(copy.data, mdps, 24U);    // the copy of real frame 12
+  can_set_checksum(&copy);
+  int blocked = (int)safety_tx_blocked;
+  can_send(&copy, 2U, false);
+  CHECK((int)safety_tx_blocked == blocked);  // accepted
+  CHECK(safety_fwd_hook(0, 0xEA) == -1);
+  int first = tx_n;
+  tx_done_all();
+  int copies = 0;
+  int others = 0;
+  for (int i = first; i < tx_n; i++) {
+    if ((tx_log[i].bus == 2U) && (tx_log[i].addr == 0xEAU)) {
+      CHECK(tx_log[i].data[2] == 12U);   // only the copy: no real frame with an older counter after it
+      copies++;
+    } else if ((tx_log[i].bus == 2U) && (tx_log[i].addr > 0x110U) && (tx_log[i].addr <= 0x11CU)) {
+      others++;
+    }
+  }
+  CHECK(copies == 1);
+  CHECK(others == 12);                    // the other forwarded frames all go
+  report("copy_removes_queued_real_mdps");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -1032,5 +1084,6 @@ int main(void) {
   accepted_host_frame_sent_however_late();
   accepted_mdps_copy_sent_however_late();
   host_copy_ahead_of_forwarding_backlog();
+  copy_removes_queued_real_mdps();
   return (failed == 0) ? 0 : 1;
 }
