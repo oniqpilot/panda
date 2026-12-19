@@ -86,8 +86,9 @@ class CanTxStats(ctypes.LittleEndianStructure):
     ("max_depth", ctypes.c_uint16 * 3),
     ("fwd_drop", ctypes.c_uint32 * 3),
     ("host_drop", ctypes.c_uint32 * 3),
-    ("wait_nack", ctypes.c_uint32 * 3),
     ("spi_nack", ctypes.c_uint32),
+    ("wait_nack", ctypes.c_uint32 * 3),
+    ("age_drop", ctypes.c_uint32 * 3),
   ]
 
 
@@ -99,6 +100,7 @@ for name, argtypes, restype in (
   ("comms_can_tx_stats", [ctypes.c_char_p], ctypes.c_int),
   ("can_tx_head_waited_too_long", [ctypes.c_uint8], ctypes.c_bool),
   ("can_tx_next", [ctypes.c_uint8, ctypes.POINTER(CANPacket)], ctypes.c_bool),
+  ("test_set_controls_allowed", [ctypes.c_bool], None),
   ("can_tx_lanes_empty", [ctypes.c_uint8], ctypes.c_bool),
   ("can_tx_clear", [ctypes.c_uint8], None),
   ("safety_fwd_hook", [ctypes.c_int, ctypes.c_int], ctypes.c_int),

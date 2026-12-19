@@ -885,7 +885,10 @@ static int returned(uint32_t addr) {
   return n;
 }
 
-static void accepted_host_frame_sent_however_late(void) {
+// review op-r2 B1 / PM (d): bus 0 held 110 ms. The frames queued before admission closed are taken late through the real
+// process_can; LFA (0x12A) without a steer request changes no safety state when accepted, so they are dropped then
+// (age_drop), not sent late. A frame whose acceptance changed state goes however late (accepted_mdps_copy_sent_however_late)
+static void stateless_host_frame_dropped_when_late(void) {
   reset(IONIQ_9);
   CANPacket_t lfa = {0};
   lfa.addr = 0x12AU;
@@ -906,11 +909,16 @@ static void accepted_host_frame_sent_however_late(void) {
   CHECK(can_tx_head_waited_too_long(0U));   // the head has waited too long: SPI admission refuses bus-0 writes now
   CHECK(!can_tx_head_waited_too_long(2U));
   advance(CAN_TX_MAX_HEAD_WAIT_US * 10U);   // held for 110 ms in all
+  can_tx_stats_t before;
+  can_tx_stats_take(&before);
   tx_done(0U);
   tx_done(0U);
-  CHECK(completed(0U, 0x12AU) == 2);
-  CHECK(count(0U, 0x12AU) == 3);  // both queued frames went out, late
-  CHECK(returned(0x12AU) == 2);
+  can_tx_stats_t after;
+  can_tx_stats_take(&after);
+  CHECK(completed(0U, 0x12AU) == 1);  // the one in the TX FIFO
+  CHECK(count(0U, 0x12AU) == 1);      // the two queued ones were not sent late
+  CHECK((after.age_drop[0] - before.age_drop[0]) == 2U);
+  CHECK(returned(0x12AU) == 0);       // and not echoed (the first one's echo was read above)
   CHECK(can_queues[0]->w_ptr == can_queues[0]->r_ptr);
   CHECK(!can_tx_head_waited_too_long(0U));  // drained: admission opens again
   // a held forwarded frame doesn't hold up host admission: host frames go ahead of it (round 4)
@@ -921,7 +929,7 @@ static void accepted_host_frame_sent_however_late(void) {
   tx_done(2U);
   CHECK(count(2U, 0x100U) == 2);
   CHECK(!can_tx_head_waited_too_long(2U));
-  report("accepted_host_frame_sent_however_late");
+  report("stateless_host_frame_dropped_when_late");
 }
 
 // PM ruling (2), through the real RX interrupt, safety hooks and process_can: an MDPS copy the safety hook accepted
@@ -1081,7 +1089,7 @@ int main(void) {
   no_second_copy_after_a_late_one();
   in_time_frame_seen_late_latches();
   forwarding_backlog_leaves_host_room();
-  accepted_host_frame_sent_however_late();
+  stateless_host_frame_dropped_when_late();
   accepted_mdps_copy_sent_however_late();
   host_copy_ahead_of_forwarding_backlog();
   copy_removes_queued_real_mdps();

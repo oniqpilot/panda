@@ -14,6 +14,7 @@ static uint32_t can_tx_fwd_drop[PANDA_CAN_CNT];   // forwarded frames dropped be
 static uint32_t can_tx_host_drop[PANDA_CAN_CNT];  // host frames dropped because their queue was full
 static uint16_t can_tx_max_depth[PANDA_CAN_CNT];  // most frames queued (both lanes) since the last 0xc7 read
 static uint32_t can_tx_wait_nack[PANDA_CAN_CNT];  // SPI writes refused because the queue's head frame waited too long
+static uint32_t can_tx_age_drop[PANDA_CAN_CNT];   // stateless host frames dropped when taken too late (can_tx_next)
 
 can_health_t can_health[PANDA_CAN_CNT] = {{0}, {0}, {0}};
 
@@ -133,15 +134,6 @@ void can_tx_clear(uint8_t bus_number) {
   can_clear(can_queues[bus_number]);
 }
 
-// the next frame for bus_number's TX FIFO: the host lane first, then the forwarding lane (process_can)
-bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
-  bool found = can_pop(can_queues[bus_number], to_send);
-  if (!found) {
-    found = can_pop(can_fwd_queues[bus_number], to_send);
-  }
-  return found;
-}
-
 // true if neither TX lane of bus_number holds a frame
 bool can_tx_lanes_empty(uint8_t bus_number) {
   const can_ring *h = can_queues[bus_number];
@@ -195,26 +187,60 @@ void can_set_orientation(bool flipped) {
 // than this: that host lane is backed up (the bus stalled, or the host's own frames pile up), so a frame queued now would
 // leave late. The host gives a write up 5 ms into a refusal, or 40 ms after card made the message (pandad
 // sendcan_age.h), so control frames are refused rather than queued behind a backlog. The check is at admission, before
-// safety_tx_hook, and nothing is ever dropped after it: a frame the safety hook accepted always goes out, however late,
-// so the safety mode's view of what reached the bus stays true (an accepted Hyundai MDPS or cluster copy keeps the real
-// frame from its receiver). A frame queued just before its bus stalls can still leave late; at most ~10 ms of frames
-// sit behind a stalled head before refusals start, like the frames already in the TX FIFO.
+// safety_tx_hook. At most ~10 ms of frames sit behind a stalled head before refusals start; of those, the ones whose
+// acceptance changed no safety state are dropped when taken late (can_tx_next), the others go out late, as a frame the
+// safety hook accepted and relied on must (an accepted Hyundai MDPS or cluster copy keeps the real frame from its
+// receiver).
 // Forwarded frames don't count: the host lane goes first, so they never hold it up.
 // 10 ms: a 100 Hz control cycle. Normally the head waits well under 1 ms.
 #define CAN_TX_MAX_HEAD_WAIT_US 10000U
 
-// when each host-lane frame went in, by slot
+// when each host-lane frame went in, and whether it may be dropped when taken late, by slot
 static uint32_t can_tx_queued_us[PANDA_CAN_CNT][CAN_TX_HOST_SIZE];
+static bool can_tx_droppable[PANDA_CAN_CNT][CAN_TX_HOST_SIZE];
 
 // push to bus_number's host lane and note when, as one step. Call with interrupts disabled
-static bool can_tx_push(uint8_t bus_number, const CANPacket_t *to_push) {
+static bool can_tx_push(uint8_t bus_number, const CANPacket_t *to_push, bool droppable) {
   can_ring *q = can_queues[bus_number];
   uint32_t slot = q->w_ptr;
   bool pushed = can_push(q, to_push);
   if (pushed) {
     can_tx_queued_us[bus_number][slot] = microsecond_timer_get();
+    can_tx_droppable[bus_number][slot] = droppable;
   }
   return pushed;
+}
+
+// The next frame for bus_number's TX FIFO (process_can): the host lane first, then the forwarding lane.
+// A host frame taken more than CAN_TX_MAX_HEAD_WAIT_US after it went in (it sat behind a stalled bus; admission stops
+// new frames only once the head has waited that long, so the ones admitted at the start of a stall would otherwise go
+// out after it, late) is dropped and counted in can_tx_age_drop if, and only if, safety_tx_hook accepting it changed
+// no safety state (can_send: can_tx_droppable). Dropping such a frame leaves the safety mode exactly where refusing it at
+// admission would have: its view of what reached the bus stays true. A frame whose acceptance changed state always goes,
+// however late: a Hyundai MDPS or cluster copy (it keeps the OEM frame from its receiver), a steering command (it moved
+// the rate-limit baseline the next command is checked against: dropped, the actuator would see a step larger than the
+// limit), a button whose state the mode tracks. The panda's own frames (no safety hook) are never dropped either.
+bool can_tx_next(uint8_t bus_number, CANPacket_t *to_send) {
+  can_ring *q = can_queues[bus_number];
+  bool found = false;
+  bool more = true;
+  while (!found && more) {
+    ENTER_CRITICAL();
+    uint32_t slot = q->r_ptr;
+    bool late = (slot != q->w_ptr) && can_tx_droppable[bus_number][slot] &&
+                ((microsecond_timer_get() - can_tx_queued_us[bus_number][slot]) > CAN_TX_MAX_HEAD_WAIT_US);
+    more = can_pop(q, to_send);
+    if (more && late) {
+      can_tx_age_drop[bus_number] += 1U;
+    } else {
+      found = more;
+    }
+    EXIT_CRITICAL();
+  }
+  if (!found) {
+    found = can_pop(can_fwd_queues[bus_number], to_send);
+  }
+  return found;
 }
 
 // true if the frame at the head of bus_number's host lane has waited more than CAN_TX_MAX_HEAD_WAIT_US (SPI admission)
@@ -269,6 +295,7 @@ void can_tx_stats_take(can_tx_stats_t *stats) {
     stats->fwd_drop[i] = can_tx_fwd_drop[i];
     stats->host_drop[i] = can_tx_host_drop[i];
     stats->wait_nack[i] = can_tx_wait_nack[i];
+    stats->age_drop[i] = can_tx_age_drop[i];
     can_tx_max_depth[i] = stats->depth[i];
   }
   EXIT_CRITICAL();
@@ -326,6 +353,22 @@ static void can_tx_purge_forwarded(uint8_t bus_number, uint32_t addr) {
   EXIT_CRITICAL();
 }
 
+// the safety state before safety_tx_hook ran on the frame can_send is taking (copy a; the hook runs the same code on
+// copy b, and safety_redundancy_check keeps b equal to a), to see whether accepting the frame changed it
+static SafetyState can_tx_state_before;
+
+static bool can_tx_state_unchanged(void) {
+  const uint8_t *before = (const uint8_t *)&can_tx_state_before;
+  const uint8_t *now = (const uint8_t *)&safety_a.state;
+  bool same = true;
+  for (uint32_t i = 0U; i < sizeof(SafetyState); i++) {
+    if (before[i] != now[i]) {
+      same = false;
+    }
+  }
+  return same;
+}
+
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   // a host frame for a full host lane is dropped before the safety hook sees it, so safety state never runs ahead of
   // the wire. Only host frames go in the host lane, so a slot found free here is still free at the push.
@@ -336,10 +379,13 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   } else {
     bool tx_allowed = skip_tx_hook;
     bool held = false;
+    bool droppable = false;
     if (!tx_allowed) {
       mpu_safety_open();
+      can_tx_state_before = safety_a.state;
       tx_allowed = safety_tx_hook(to_push) != 0;
       held = tx_allowed && safety_tx_held(to_push);
+      droppable = tx_allowed && can_tx_state_unchanged();
       if (tx_allowed && !held && (bus_number < PANDA_CAN_CNT)) {
         can_tx_purge_forwarded(bus_number, to_push->addr);
       }
@@ -350,7 +396,7 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
       if (!held && (bus_number < PANDA_CAN_CNT)) {
         // add CAN packet to send queue
         ENTER_CRITICAL();
-        tx_buffer_overflow += can_tx_push(bus_number, to_push) ? 0U : 1U;
+        tx_buffer_overflow += can_tx_push(bus_number, to_push, droppable) ? 0U : 1U;
         can_tx_note_depth(bus_number);
         EXIT_CRITICAL();
         process_can(CAN_NUM_FROM_BUS_NUM(bus_number));

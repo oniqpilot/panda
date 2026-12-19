@@ -111,6 +111,27 @@ static void can_tx_stats_request(void) {
   CANPacket_t pkt = {0};
   pkt.addr = 0x100U;
   can_set_checksum(&pkt);
+  CANPacket_t diag = {0};
+  diag.addr = 0x7E0U;
+  diag.data_len_code = 8U;
+  can_set_checksum(&diag);
+  CHECK(set_safety_hooks(SAFETY_ELM327, 0U) == 0);  // its hook keeps no state: a late frame may be dropped
+  for (int i = 0; i < 3; i++) {
+    CANPacket_t p = diag;
+    can_send(&p, 1U, false);           // bus 1: 3 host frames accepted
+  }
+  CHECK(can_tx_depth(1U) == 3U);
+  fake_us += 20000U;                   // and taken 20 ms later: dropped (age_drop)
+  CANPacket_t out;
+  CHECK(!can_tx_next(1U, &out));
+  for (uint32_t i = 0U; i < (CAN_TX_HOST_SIZE - 1U); i++) {
+    CANPacket_t p = pkt;
+    can_send(&p, 0U, true);            // bus 0: the host lane full of the panda's own frames
+  }
+  for (int i = 0; i < 5; i++) {
+    CANPacket_t p = pkt;
+    can_send(&p, 0U, false);           // 5 host frames dropped for a full host lane (host_drop)
+  }
   for (int i = 0; i < 40; i++) {
     can_forward(&pkt, 1U);   // bus 1: 40 queued
   }
@@ -125,10 +146,12 @@ static void can_tx_stats_request(void) {
   CHECK(len == (int)sizeof(can_tx_stats_t));
   can_tx_stats_t s;
   (void)memcpy(&s, resp, sizeof(s));
-  CHECK((s.depth[0] == 0U) && (s.depth[1] == 40U) && (s.depth[2] == 229U));
-  CHECK((s.max_depth[1] == 40U) && (s.max_depth[2] == 229U));
+  CHECK((s.depth[0] == 186U) && (s.depth[1] == 40U) && (s.depth[2] == 229U));
+  CHECK((s.max_depth[0] == 186U) && (s.max_depth[1] == 40U) && (s.max_depth[2] == 229U));
   CHECK((s.fwd_drop[0] == 0U) && (s.fwd_drop[1] == 0U) && (s.fwd_drop[2] == 71U));
-  CHECK((s.host_drop[2] == 0U) && (s.wait_nack[0] == 0U) && (s.wait_nack[1] == 2U) && (s.wait_nack[2] == 0U));
+  CHECK((s.host_drop[0] == 5U) && (s.host_drop[1] == 0U) && (s.host_drop[2] == 0U));
+  CHECK((s.wait_nack[0] == 0U) && (s.wait_nack[1] == 2U) && (s.wait_nack[2] == 0U));
+  CHECK((s.age_drop[0] == 0U) && (s.age_drop[1] == 3U) && (s.age_drop[2] == 0U));
   CHECK(s.spi_nack == 7U);
   printf("RESP 0xc7 %d ", len);
   for (int i = 0; i < len; i++) {

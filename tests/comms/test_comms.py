@@ -48,15 +48,23 @@ class TestMainComms(unittest.TestCase):
   def test_can_tx_stats_decodes_the_compiled_reply(self):
     p = Panda.__new__(Panda)  # no device: only the handle is used
     p._handle = ReplayHandle(self.replies)
-    self.assertEqual(Panda.CAN_TX_STATS_STRUCT.size, len(self.replies[0xc7]))
-    self.assertEqual({
-      "depth": [0, 40, 229],
-      "max_depth": [0, 40, 229],
+    self.assertEqual(Panda.CAN_TX_STATS_SIZE, len(self.replies[0xc7]))
+    full = {
+      "depth": [186, 40, 229],
+      "max_depth": [186, 40, 229],
       "fwd_drop": [0, 0, 71],
-      "host_drop": [0, 0, 0],
-      "wait_nack": [0, 2, 0],
+      "host_drop": [5, 0, 0],
       "spi_nack": 7,
-    }, p.can_tx_stats())
+      "wait_nack": [0, 2, 0],
+      "age_drop": [0, 3, 0],
+    }
+    self.assertEqual(full, p.can_tx_stats())
+    # an older firmware's shorter reply (its fields first, at the same offsets): only the fields it has
+    first = {k: full[k] for k in ("depth", "max_depth", "fwd_drop", "host_drop", "spi_nack")}
+    p._handle = ReplayHandle({0xc7: self.replies[0xc7][:40]})
+    self.assertEqual(first, p.can_tx_stats())
+    p._handle = ReplayHandle({0xc7: self.replies[0xc7][:52]})
+    self.assertEqual({**first, "wait_nack": [0, 2, 0]}, p.can_tx_stats())
 
 
 if __name__ == "__main__":

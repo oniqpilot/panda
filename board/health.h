@@ -70,6 +70,9 @@ typedef struct __attribute__((packed)) {
   uint16_t max_depth[3];  // most frames queued since the last read
   uint32_t fwd_drop[3];   // forwarded frames dropped since boot to keep the host's slots free
   uint32_t host_drop[3];  // host frames dropped since boot because their queue was full
-  uint32_t wait_nack[3];  // SPI writes refused since boot because the queue's head frame waited past CAN_TX_MAX_HEAD_WAIT_US
   uint32_t spi_nack;      // CAN TX writes refused (SPI NACK) since boot
+  // appended after the first version's fields, so a reader of that 40-byte version keeps its offsets
+  uint32_t wait_nack[3];  // SPI writes refused since boot because the queue's head frame waited past CAN_TX_MAX_HEAD_WAIT_US
+  uint32_t age_drop[3];   // host frames dropped since boot when taken past CAN_TX_MAX_HEAD_WAIT_US (only those whose
+                          // safety_tx_hook acceptance changed no safety state, see can_tx_next)
 } can_tx_stats_t;

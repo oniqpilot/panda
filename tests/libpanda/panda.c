@@ -19,6 +19,12 @@ void mpu_safety_close(void) { }
 #include "main_definitions.h"
 #include "drivers/can_common.h"
 
+// test only: openpilot engaged, on both safety copies (opendbc's libsafety has set_controls_allowed; libpanda does not)
+void test_set_controls_allowed(bool c) {
+  safety_a.state.controls_allowed = c;
+  safety_b.state.controls_allowed = c;
+}
+
 can_ring *rx_q = &can_rx_q;
 can_ring *tx1_q = &can_tx1_q;
 can_ring *tx2_q = &can_tx2_q;

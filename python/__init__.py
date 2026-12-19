@@ -603,22 +603,32 @@ class Panda:
       "can_core_reset_count": a[25],
     }
 
-  CAN_TX_STATS_STRUCT = struct.Struct("<3H3H3I3I3II")
+  # the first version's fields, then the ones appended after it (a firmware sends what it has, a reader takes its prefix)
+  CAN_TX_STATS_BASE = struct.Struct("<3H3H3I3II")
+  CAN_TX_STATS_APPENDED = (("wait_nack", struct.Struct("<3I")), ("age_drop", struct.Struct("<3I")))
+  CAN_TX_STATS_SIZE = CAN_TX_STATS_BASE.size + sum(f.size for _, f in CAN_TX_STATS_APPENDED)
 
   def can_tx_stats(self):
     """CAN TX queues by bus number: depth now, most since the last read, and since boot: forwarded frames dropped,
-    host frames dropped for a full queue, SPI CAN TX writes refused because the queue's head waited too long (by bus),
-    and all SPI CAN TX NACKs (oniq firmware, control request 0xc7). Reading starts a new max_depth window."""
-    dat = self._handle.controlRead(Panda.REQUEST_IN, 0xc7, 0, 0, self.CAN_TX_STATS_STRUCT.size)
-    a = self.CAN_TX_STATS_STRUCT.unpack(dat)
-    return {
+    host frames dropped for a full queue, all SPI CAN TX NACKs, SPI CAN TX writes refused because the queue's head waited
+    too long, and host frames dropped when taken too late (oniq firmware, control request 0xc7). Reading starts a new
+    max_depth window. An older firmware's shorter reply gives only the fields it has."""
+    dat = bytes(self._handle.controlRead(Panda.REQUEST_IN, 0xc7, 0, 0, self.CAN_TX_STATS_SIZE))
+    a = self.CAN_TX_STATS_BASE.unpack_from(dat)
+    out = {
       "depth": list(a[0:3]),
       "max_depth": list(a[3:6]),
       "fwd_drop": list(a[6:9]),
       "host_drop": list(a[9:12]),
-      "wait_nack": list(a[12:15]),
-      "spi_nack": a[15],
+      "spi_nack": a[12],
     }
+    pos = self.CAN_TX_STATS_BASE.size
+    for name, f in self.CAN_TX_STATS_APPENDED:
+      if len(dat) < pos + f.size:
+        break
+      out[name] = list(f.unpack_from(dat, pos))
+      pos += f.size
+    return out
 
   # ******************* control *******************
 
@@ -752,32 +762,39 @@ class Panda:
 
   @ensure_can_packet_version
   def can_send_many(self, arr, *, fd=False, timeout=CAN_SEND_TIMEOUT_MS):
-    # one write per bus, lowest bus first: over SPI the panda takes a write only if all of its frames fit, so a bus
-    # with a full TX queue refuses only its own frames and the other buses' frames still go. If a bus is still refused
-    # at the deadline, the rest of its frames are given up and PandaSpiNackResponse is raised once every bus was tried
+    # one write per bus: over SPI the panda takes a write only if all of its frames fit, so a bus with a full TX lane
+    # refuses only its own frames. The buses take turns, each round one write for every bus still sending, so a
+    # refused bus never holds up another, even with timeout 0 (no deadline: a refused bus is retried until it takes
+    # its frames). A bus still refused at the deadline gives up the rest of its frames, and PandaSpiNackResponse is
+    # raised once every other bus is done.
+    msgs = list(arr)  # arr may be a one-shot iterable: read it once
     deadline = time.monotonic() + (timeout * 1e-3 if timeout != 0 else math.inf)
+    pending = {bus: [bytes(c) for c in pack_can_buffer([m for m in msgs if m[2] == bus], chunk=True, fd=fd)]
+               for bus in sorted({m[2] for m in msgs})}
     refused = None
-    for bus in sorted({msg[2] for msg in arr}):
-      try:
-        self._can_send_chunks(pack_can_buffer([msg for msg in arr if msg[2] == bus], chunk=True, fd=fd), deadline, timeout)
-      except PandaSpiNackResponse as e:
-        refused = e
-    if refused is not None:
-      raise refused
-
-  def _can_send_chunks(self, snds, deadline, timeout):
-    for tx in snds:
-      while len(tx) > 0:
+    while pending:
+      all_refused = True
+      for bus in list(pending):
+        chunks = pending[bus]
         try:
-          bs = self._handle.bulkWrite(3, tx, timeout=timeout)
-        except PandaSpiNackResponse:
-          # the panda's CAN TX buffers are full. try this chunk again if there's time for it,
+          bs = self._handle.bulkWrite(3, chunks[0], timeout=timeout)
+        except PandaSpiNackResponse as e:
+          # the panda's TX lane for this bus is full or held. try it again next round if there's time for it,
           # so a timeout of one retry period or less means a single attempt
           if time.monotonic() + self.CAN_SEND_RETRY_S > deadline:
-            raise
-          time.sleep(self.CAN_SEND_RETRY_S)
+            refused = e
+            del pending[bus]
           continue
-        tx = tx[bs:]
+        all_refused = False
+        chunks[0] = chunks[0][bs:]
+        if len(chunks[0]) == 0:
+          chunks.pop(0)
+        if not chunks:
+          del pending[bus]
+      if pending and all_refused:
+        time.sleep(self.CAN_SEND_RETRY_S)
+    if refused is not None:
+      raise refused
 
   def can_send(self, addr, dat, bus, *, fd=False, timeout=CAN_SEND_TIMEOUT_MS):
     self.can_send_many([[addr, dat, bus]], fd=fd, timeout=timeout)

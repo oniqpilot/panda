@@ -324,12 +324,12 @@ class TestCanTxStarvation(unittest.TestCase):
     self.assertTrue(spi_write(control_write(3)[3:]))     # the bus-2 copy on its own goes
     s = stats()
     self.assertEqual([2, 0, 0], [a - b for a, b in zip(s.wait_nack, self.base.wait_nack, strict=True)])
-    # nothing that went in is dropped: both messages leave, in order, however late
+    # the frames that went in are taken 100 ms late. allOutput's hook keeps no state, so accepting them changed nothing:
+    # they are dropped, as if refused at admission (review op-r2 B1). A frame whose acceptance changed state is never
+    # dropped (TestAcceptedCopiesReachTheBus)
     TIMER_US.value += 100_000
-    out = []
-    while (pkt := tx_pop(0)) is not None:
-      out.append((pkt.addr, msg_of(pkt)))
-    self.assertEqual([(a, m) for m in (1, 2) for a in (0x1A0, 0xCB, 0x12A)], out)
+    self.assertIsNone(tx_pop(0))
+    self.assertEqual([6, 0, 0], [a - b for a, b in zip(stats().age_drop, self.base.age_drop, strict=True)])
     self.assertFalse(lpp.can_tx_head_waited_too_long(0))
     self.assertTrue(spi_write(control_write(4)[:3]))     # drained: admitted again
 
@@ -422,6 +422,42 @@ class TestPythonCanSend(unittest.TestCase):
     self.assertEqual([0xEA], addrs(lpp.tx3_q))
     self.assertEqual([{0}, {2}], [write_buses(w) for w in self.panda._handle.writes])
 
+  def test_one_shot_iterable_is_sent_whole(self):
+    # review panda-r3 B1: the frames were read once to find the buses and again per bus, so a generator sent nothing
+    self.panda.can_send_many(iter([[a, d, b] for a, d, b in control_write()]))
+    self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
+    self.assertEqual([0xEA], addrs(lpp.tx3_q))
+
+  def test_refused_bus_never_holds_up_another_with_no_deadline(self):
+    # review panda-r3 B1: with timeout 0 a refused bus is retried until it takes its frames; the other buses must not
+    # wait for that. Bus 0 full and drained by its TX interrupt only after 3 refusals
+    self.assertTrue(fill(0))
+    handle = self.panda._handle = DrainingHandle(bus=0, after=3)
+    self.panda.can_send_many([[a, d, b] for a, d, b in control_write()], timeout=0)
+    self.assertEqual([0xEA], addrs(lpp.tx3_q))
+    self.assertEqual([0x1A0, 0xCB, 0x12A], addrs(lpp.tx1_q))
+    self.assertEqual([(0, False), (2, True), (0, False), (0, False), (0, True)], handle.results)
+
+
+class DrainingHandle(SpiCanHandle):
+  """SpiCanHandle whose bus `bus` is emptied by its TX interrupt after `after` refused writes. results: (bus, taken)"""
+  def __init__(self, bus, after):
+    super().__init__()
+    self.bus, self.after, self.results = bus, after, []
+
+  def bulkWrite(self, endpoint, data, timeout=0):
+    bus, = write_buses(bytes(data))
+    try:
+      n = super().bulkWrite(endpoint, data, timeout)
+    except PandaSpiNackResponse:
+      self.results.append((bus, False))
+      if bus == self.bus and sum(1 for b, ok in self.results if b == bus and not ok) == self.after:
+        while tx_pop(bus) is not None:
+          pass
+      raise
+    self.results.append((bus, True))
+    return n
+
 
 IONIQ_9 = int(HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.CANFD_ANGLE_STEERING)
 MDPS_FWD_UNBLOCK_FRAMES = 5  # hyundai_canfd.h: real MDPS frames with no accepted copy before the real one is forwarded
@@ -479,6 +515,66 @@ class TestAcceptedCopiesReachTheBus(unittest.TestCase):
     self.assertTrue(spi_write([(0xEA, copy := self.mdps(), 2)]))
     self.assertFalse(self.camera_gets_real_mdps())
     self.assertEqual([(0xEA, copy)], self.queued(2))
+
+  # review op-r2 B1 / PM (d): a host frame taken past the bound is dropped only if accepting it changed no safety state
+  def late(self, bus, frames):
+    """frames written, then taken 20 ms later: (what left, how many were dropped as late)"""
+    before = stats().age_drop[bus]
+    self.assertTrue(spi_write(frames))
+    TIMER_US.value += 2 * MAX_HEAD_WAIT_US
+    return [p.addr for p in iter(lambda: tx_pop(bus), None)], stats().age_drop[bus] - before
+
+  def feed(self):
+    """the car moving at 10 m/s, the camera asking for Lv2 1, the real MDPS at 0 deg"""
+    self.rx("WHEEL_SPEEDS", 0, {f"WHL_Spd{p}Val": 36 for p in ("FL", "FR", "RL", "RR")})
+    self.rx("LFA_ALT", 2, {"ADAS_ActvACILvl2Sta": 1})
+    self.rx("MDPS", 0, {"MDPS_ADASAciActvSta_Lv2": 1, "MDPS_EstStrAnglVal": 0})
+
+  def lfa_alt(self, steering, angle=0.0):
+    _, dat, _ = self.packer.make_can_msg("LFA_ALT", 0, {"ADAS_StrAnglReqVal": angle, "ADAS_ActvACILvl2Sta": 2 if steering else 1,
+                                                        "ADAS_ACIAnglTqRedcGainVal": 1.0 if steering else 0})
+    return (0xCB, bytes(dat), 0)
+
+  def test_late_frame_whose_acceptance_kept_no_state_is_dropped(self):
+    lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9)
+    _, lfa, _ = self.packer.make_can_msg("LFA", 0, {})
+    for frame in ((0x12A, bytes(lfa), 0), self.lfa_alt(steering=False)):   # not steering: the hook keeps nothing
+      blocked = SAFETY_TX_BLOCKED.value
+      self.assertEqual(([], 1), self.late(0, [frame]))
+      self.assertEqual(blocked, SAFETY_TX_BLOCKED.value)                    # accepted, then dropped late
+    self.assertEqual([0xCB], self.queued_now(0, [self.lfa_alt(steering=False)]))  # in time: it goes
+
+  def test_late_means_past_the_bound(self):
+    # taken exactly MAX_HEAD_WAIT_US after it was queued: still in time; 1 us later: late
+    lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9)
+    for wait_us, left in ((MAX_HEAD_WAIT_US, [0xCB]), (MAX_HEAD_WAIT_US + 1, [])):
+      self.assertTrue(spi_write([self.lfa_alt(steering=False)]))
+      TIMER_US.value += wait_us
+      self.assertEqual(left, [p.addr for p in iter(lambda: tx_pop(0), None)])
+
+  def queued_now(self, bus, frames):
+    """frames written and taken at once: what left"""
+    self.assertTrue(spi_write(frames))
+    return [p.addr for p in iter(lambda: tx_pop(bus), None)]
+
+  def test_late_steering_command_is_sent(self):
+    # steering moves the safety mode's angle baseline (desired_angle_last) and keeps the real MDPS from the camera
+    # (hyundai_op_lfa_active): dropped, the MDPS would get a step past the rate limit, so it goes however late
+    lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9)
+    for _ in range(10):
+      self.feed()
+    lpp.test_set_controls_allowed(True)
+    for angle in (0.1, 0.2):
+      self.feed()
+      blocked = SAFETY_TX_BLOCKED.value
+      self.assertEqual(([0xCB], 0), self.late(0, [self.lfa_alt(steering=True, angle=angle)]))
+      self.assertEqual(blocked, SAFETY_TX_BLOCKED.value)
+
+  def test_late_copies_are_sent(self):
+    lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9 | int(HyundaiSafetyFlags.LONG))
+    self.assertEqual(([0xEA], 0), self.late(2, [(0xEA, self.mdps(), 2)]))
+    cam, _ = self.camera_cluster()
+    self.assertEqual(([CLUSTER], 0), self.late(0, [(CLUSTER, cam, 0)]))
 
   def test_accepted_mdps_copy_is_sent_however_late(self):
     lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, IONIQ_9)
@@ -731,9 +827,10 @@ class TestSeg30Load(unittest.TestCase):
     ]))
     s = stats()
     self.delta = {k: [a - b for a, b in zip(getattr(s, k), getattr(self.base, k), strict=True)]
-                  for k in ("fwd_drop", "host_drop", "wait_nack")}
+                  for k in ("fwd_drop", "host_drop", "wait_nack", "age_drop")}
     print(" ".join([f"{name}: forwarded frames dropped {self.delta['fwd_drop']}, host frames dropped for a full queue",
-                    f"{self.delta['host_drop']}, writes refused behind a held head {self.delta['wait_nack']}"]))
+                    f"{self.delta['host_drop']}, writes refused behind a held head {self.delta['wait_nack']},",
+                    f"host frames dropped when taken late {self.delta['age_drop']}"]))
     return late
 
   @staticmethod
@@ -742,8 +839,9 @@ class TestSeg30Load(unittest.TestCase):
 
   def assert_every_acked_frame_left(self, m):
     # nothing the safety hook accepted is dropped: every ACKed host frame left its queue or is still in it
-    self.assertEqual(m.acked[0], len(m.bus0_left) + m.still_queued[0])
-    self.assertEqual(m.acked[2], len(m.copy_waits) + m.still_queued[2])
+    # allOutput's hook keeps no state, so a frame taken past the bound may be dropped (age_drop); nothing else is
+    self.assertEqual(m.acked[0], len(m.bus0_left) + m.still_queued[0] + self.delta["age_drop"][0])
+    self.assertEqual(m.acked[2], len(m.copy_waits) + m.still_queued[2] + self.delta["age_drop"][2])
     self.assertEqual([0, 0, 0], self.delta["host_drop"])
     self.assertEqual(0, TX_BUFFER_OVERFLOW.value - self.overflow)
 
@@ -783,16 +881,17 @@ class TestSeg30Load(unittest.TestCase):
     self.assertLess(self.copy_gap(m), 0.011)
 
   def test_bus0_stalled(self):
-    # frames queued before bus 0 stalled wait it out and go (late); new bus-0 writes are refused once the head has
-    # waited 10 ms, and the host gives them up, so at most ~10 ms of messages are held
+    # new bus-0 writes are refused once the head has waited 10 ms, and the host gives them up; the frames queued before
+    # that (two messages: the second at the bound) are taken late when bus 0 resumes. allOutput's hook keeps no state,
+    # so they are dropped then rather than sent late (review op-r2 B1); a frame whose acceptance changed safety state
+    # would still go, late (TestAcceptedCopiesReachTheBus)
     m = Bus0StalledModel(max_age_ms=40).run()
     self.report("bus-0 stalled model", m)
     self.assert_every_acked_frame_left(m)
     self.assertGreater(m.given_up[0], 0)
     self.assertGreater(self.delta["wait_nack"][0], 0)
-    held = [a for a in m.bus0_left if a > MAX_HEAD_WAIT_US / 1e6]
-    self.assertLessEqual(len(held), 2 * 3)        # at most two messages went in during the stall (the second at the bound)
-    self.assertLessEqual(max(m.bus0_left), 0.101)
+    self.assertEqual([2 * 3, 0, 0], self.delta["age_drop"])
+    self.assertLess(max(m.bus0_left), MAX_HEAD_WAIT_US / 1e6)  # no bus-0 frame left late
     # the copies to the camera are only delayed by the host spending its NACK budget on bus 0 first, never refused
     self.assertEqual(0, m.given_up[2])
     self.assertEqual(0, self.delta["wait_nack"][2])
