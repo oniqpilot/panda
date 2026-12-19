@@ -444,15 +444,49 @@ class TestPythonCanSend(unittest.TestCase):
     self.panda.can_send_many([(0x100 + i, bytes(8), 0) for i in range(19)])
     self.assertEqual([266], [len(w) for w in self.panda._handle.writes])
 
+  def timed(self, frames, timeout, **handle):
+    """can_send_many on a fake clock from t = 0: (the handle's results with times in ms, raised, when it returned in ms)"""
+    clock = [100.0]
+    h = self.panda._handle = TimedHandle(clock, **{k: {b: 100.0 + t if k == "refuse_until" else t for b, t in v.items()}
+                                                   for k, v in handle.items()})
+    raised = False
+    with mock.patch("time.monotonic", lambda: clock[0]), mock.patch("time.sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+      try:
+        self.panda.can_send_many([(0x100 + b, bytes(8), b) for b in frames], timeout=timeout)
+      except PandaSpiNackResponse:
+        raised = True
+    def ms(t):
+      return round((t - 100.0) * 1e3, 3)
+    return [(b, ok, ms(at)) for b, ok, at in h.results], raised, ms(clock[0])
+
   def test_refused_bus_never_retried_past_the_deadline(self):
     # review panda-r4 B1: timeout 5 ms; bus 0 refuses until 6 ms, the bus-1 and bus-2 writes take 3 ms each. Bus 0's
-    # retry would start at 6 ms, past the deadline: it is given up, and the refusal raised once the others are sent
-    clock = [100.0]
-    handle = self.panda._handle = TimedHandle(clock, refuse_until={0: 100.006}, takes={1: 0.003, 2: 0.003})
-    with mock.patch("time.monotonic", lambda: clock[0]), mock.patch("time.sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
-      with self.assertRaises(PandaSpiNackResponse):
-        self.panda.can_send_many([(0x100, bytes(8), 0), (0x101, bytes(8), 1), (0x102, bytes(8), 2)], timeout=5)
-    self.assertEqual([(0, False, 100.0), (1, True, 100.0), (2, True, 100.003)], handle.results)
+    # turn comes back at 6 ms, past the deadline: it is given up, and the refusal raised once the others are sent
+    results, raised, _ = self.timed((0, 1, 2), 5, refuse_until={0: 0.006}, takes={1: 0.003, 2: 0.003})
+    self.assertEqual([(0, False, 0.0), (1, True, 0.0), (2, True, 3.0)], results)
+    self.assertTrue(raised)
+
+  def test_refused_bus_retried_on_its_next_turn_before_the_deadline(self):
+    # review panda-r5 B1: timeout 5 ms; bus 0 refuses until 4.2 ms, bus 1's write takes 4.5 ms: bus 0 is retried at
+    # 4.5 ms with no extra wait, still before the deadline, and goes
+    results, raised, _ = self.timed((0, 1), 5, refuse_until={0: 0.0042}, takes={1: 0.0045})
+    self.assertEqual([(0, False, 0.0), (1, True, 0.0), (0, True, 4.5)], results)
+    self.assertFalse(raised)
+
+  def test_no_wait_when_no_retry_fits(self):
+    # review panda-r5 B1: one bus, timeout 1 ms, its refusal takes 0.3 ms: a retry after one retry period would start
+    # past the deadline, so it raises at 0.3 ms without waiting
+    results, raised, returned = self.timed((0,), 1, refuse_until={0: 1.0}, takes={}, nack_takes={0: 0.0003})
+    self.assertEqual([(0, False, 0.0)], results)
+    self.assertTrue(raised)
+    self.assertEqual(0.3, returned)
+
+  def test_retry_after_the_wait_when_it_fits(self):
+    # review op-r4 B1: one bus, timeout 2 ms, its first refusal takes 0.25 ms and the next write is taken: it waits
+    # one retry period and goes at 1.25 ms
+    results, raised, _ = self.timed((0,), 2, refuse_until={0: 0.0002}, takes={}, nack_takes={0: 0.00025})
+    self.assertEqual([(0, False, 0.0), (0, True, 1.25)], results)
+    self.assertFalse(raised)
 
   def test_partly_taken_chunk_is_finished_before_the_next_bus(self):
     # the rest of a chunk the handle took only part of goes next, before another bus's write
@@ -478,15 +512,16 @@ class TestPythonCanSend(unittest.TestCase):
 
 
 class TimedHandle:
-  """a handle on a fake clock: bus b refuses until refuse_until[b], a write for bus b takes takes[b] seconds.
-  results: (bus, taken, at)"""
-  def __init__(self, clock, refuse_until, takes):
-    self.clock, self.refuse_until, self.takes, self.results = clock, refuse_until, takes, []
+  """a handle on a fake clock: bus b refuses until refuse_until[b], a write for bus b takes takes[b] seconds and a
+  refusal nack_takes[b]. results: (bus, taken, at)"""
+  def __init__(self, clock, refuse_until, takes, nack_takes=None):
+    self.clock, self.refuse_until, self.takes, self.nack_takes, self.results = clock, refuse_until, takes, nack_takes or {}, []
 
   def bulkWrite(self, endpoint, data, timeout=0):
     bus, = write_buses(bytes(data))
     at = self.clock[0]
     if at < self.refuse_until.get(bus, 0):
+      self.clock[0] += self.nack_takes.get(bus, 0)
       self.results.append((bus, False, round(at, 6)))
       raise PandaSpiNackResponse
     self.clock[0] += self.takes.get(bus, 0)

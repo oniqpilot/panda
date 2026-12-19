@@ -770,9 +770,10 @@ class Panda:
     # one write per bus: over SPI the panda takes a write only if all of its frames fit, so a bus with a full TX lane
     # refuses only its own frames. The buses take turns, each round one chunk for every bus still sending, so a
     # refused bus never holds up another, even with timeout 0 (no deadline: a refused bus is retried until it takes
-    # its frames). A refused bus is tried again only while a retry still starts before the deadline, checked right
-    # before the retry; past it the bus gives up the rest of its frames, and PandaSpiNackResponse is raised once every
-    # other bus is done.
+    # its frames). A refused bus is retried when its turn comes back if that is still before the deadline; past it the
+    # bus gives up the rest of its frames. When every bus still sending was refused in a round, the loop waits one retry
+    # period only if the retry still starts before the deadline, otherwise they all give up at once.
+    # PandaSpiNackResponse is raised once every other bus is done.
     msgs = list(arr)  # arr may be a one-shot iterable: read it once
     deadline = time.monotonic() + (timeout * 1e-3 if timeout != 0 else math.inf)
     pending = {bus: [bytes(c) for c in pack_can_buffer([m for m in msgs if m[2] == bus], chunk=True, fd=fd) if len(c) > 0]
@@ -782,7 +783,7 @@ class Panda:
     while pending:
       all_refused = True
       for bus in list(pending):
-        if bus in last_nack and time.monotonic() + self.CAN_SEND_RETRY_S > deadline:
+        if bus in last_nack and time.monotonic() >= deadline:
           # no time left to retry it (a refusal, or the other buses' turns, took it): give its frames up
           given_up = last_nack[bus]
           del pending[bus]
@@ -798,15 +799,18 @@ class Panda:
               chunks.pop(0)
               break
         except PandaSpiNackResponse as e:
-          # the panda's TX lane for this bus is full or held: tried again next round if there's time for it then,
-          # so a timeout of one retry period or less means a single attempt
+          # the panda's TX lane for this bus is full or held: tried again on its next turn if that is before the deadline
           last_nack[bus] = e
           continue
         last_nack.pop(bus, None)
         if not chunks:
           del pending[bus]
       if pending and all_refused:
-        time.sleep(self.CAN_SEND_RETRY_S)
+        if time.monotonic() + self.CAN_SEND_RETRY_S < deadline:
+          time.sleep(self.CAN_SEND_RETRY_S)
+        else:
+          given_up = last_nack[next(iter(pending))]
+          pending.clear()
     if given_up is not None:
       raise given_up
 
