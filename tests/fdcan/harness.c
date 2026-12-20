@@ -1068,6 +1068,56 @@ static void copy_removes_queued_real_mdps(void) {
   report("copy_removes_queued_real_mdps");
 }
 
+static void cluster_cars_checksum(CANPacket_t *p) {
+  const uint32_t crc = hyundai_common_canfd_compute_checksum(p);
+  p->data[0] = crc & 0xFFU;
+  p->data[1] = crc >> 8;
+  can_set_checksum(p);
+}
+
+static void cluster_cars_replaces_only_the_forward(void) {
+  reset(IONIQ_9 | 16384U);
+  CANPacket_t camera = {0};
+  camera.addr = 0x162U;
+  camera.bus = 2U;
+  camera.fd = 1U;
+  camera.data_len_code = 13U;
+  camera.data[2] = 255U;
+  camera.data[8] = 2U;
+  cluster_cars_checksum(&camera);
+  rx(2U, camera.addr, camera.data, camera.data_len_code);
+  tx_done_all();
+  CHECK((tx_n == 1) && (tx_log[0].bus == 0U) && (memcmp(tx_log[0].data, camera.data, 32U) == 0));
+
+  CANPacket_t host = camera;
+  host.bus = 0U;
+  host.data[8] = 4U;
+  cluster_cars_checksum(&host);
+  const int blocked = (int)safety_tx_blocked;
+  can_send(&host, 0U, false);
+  tx_done_all();
+  CHECK((tx_n == 1) && ((int)safety_tx_blocked == blocked));  // host copy is accepted and held
+
+  fake_us += 50000U;
+  camera.data[2] = 0U;
+  camera.data[27] = 5U;  // the new camera frame carries a different FCA fault
+  cluster_cars_checksum(&camera);
+  rx(2U, camera.addr, camera.data, camera.data_len_code);
+  tx_done_all();
+  CANPacket_t expected = camera;
+  expected.data[8] = 4U;
+  cluster_cars_checksum(&expected);
+  CHECK((tx_n == 2) && (tx_log[1].bus == 0U) && (memcmp(tx_log[1].data, expected.data, 32U) == 0));
+
+  fake_us += 100000U;
+  camera.data[2] = 1U;
+  cluster_cars_checksum(&camera);
+  rx(2U, camera.addr, camera.data, camera.data_len_code);
+  tx_done_all();
+  CHECK((tx_n == 3) && (tx_log[2].bus == 0U) && (memcmp(tx_log[2].data, camera.data, 32U) == 0));
+  report("cluster_cars_replaces_only_the_forward");
+}
+
 int main(void) {
   void *ram = mmap((void *)RAM_BASE, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (ram != (void *)RAM_BASE) {
@@ -1098,5 +1148,6 @@ int main(void) {
   accepted_mdps_copy_sent_however_late();
   host_copy_ahead_of_forwarding_backlog();
   copy_removes_queued_real_mdps();
+  cluster_cars_replaces_only_the_forward();
   return (failed == 0) ? 0 : 1;
 }

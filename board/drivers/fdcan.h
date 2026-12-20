@@ -310,7 +310,7 @@ static void can_rx(uint8_t can_number) {
     mpu_safety_open();
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
-    // a frame the safety mode sends right behind this one on the same bus (Hyundai CAN-FD SPAS2 blinker piggyback)
+    // Safety may send behind this frame on the same bus or replace its allowed forward.
     CANPacket_t to_send_behind;
     bool send_behind = safety_rx_tx_hook(&to_push, &to_send_behind);
     mpu_safety_close();
@@ -324,14 +324,15 @@ static void can_rx(uint8_t can_number) {
       to_send.addr = to_push.addr;
       to_send.bus = to_push.bus;
       to_send.data_len_code = to_push.data_len_code;
-      (void)memcpy(to_send.data, to_push.data, dlc_to_len[to_push.data_len_code]);
+      const bool replace = send_behind && (to_send_behind.bus == (uint8_t)bus_fwd_num);
+      (void)memcpy(to_send.data, replace ? to_send_behind.data : to_push.data, GET_LEN(&to_push));
       can_set_checksum(&to_send);
 
       can_forward(&to_send, (uint8_t)bus_fwd_num);
       can_health[can_number].total_fwd_cnt += 1U;
     }
 
-    if (send_behind) {
+    if (send_behind && (to_send_behind.bus == bus_number)) {
       can_send_behind(can_number, &to_send_behind, to_push.addr);
     }
 

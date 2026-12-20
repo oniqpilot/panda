@@ -36,6 +36,7 @@ SCENARIOS = (
   "forwarding_backlog_leaves_host_room",
   "stateless_host_frame_dropped_when_late", "accepted_mdps_copy_sent_however_late", "host_copy_ahead_of_forwarding_backlog",
   "copy_removes_queued_real_mdps",
+  "cluster_cars_replaces_only_the_forward",
 )
 
 
